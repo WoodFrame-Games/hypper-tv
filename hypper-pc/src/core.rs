@@ -1,4 +1,4 @@
-use hypper_rust::client::{Photon, HOST, PORT};
+use hypper_rust::client::{event_actor, event_int, Photon, HOST, PORT};
 use std::time::{Duration, Instant};
 
 use crate::args::Config;
@@ -98,14 +98,87 @@ fn connect(host: &str, port: u16) -> Result<Photon, String> {
     Err(format!("cannot connect to {host}:{port}"))
 }
 
+/// Ждём входа игрока (event 255) и его Instantiate (event 202), иначе
+/// клиент игры во время загрузки выбрасывает наши sync-события.
+fn wait_for_client(g: &mut Photon, timeout_secs: u32) -> bool {
+    if timeout_secs == 0 {
+        log!("ожидание игрока отключено; строю стену сразу");
+        return false;
+    }
+    let owner = g.actor.unwrap_or(1);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.min(300) as u64);
+    let mut joining = None;
+    log!("жду входа игрока и окончания загрузки (до {} с)", timeout_secs.min(300));
+    while !STOP.load(Ordering::Relaxed) && Instant::now() < deadline {
+        g.keepalive(200);
+        for (mtype, data) in g.drain_backlog() {
+            if mtype != 4 || data.is_empty() {
+                continue;
+            }
+            match data[0] {
+                255 => {
+                    if let Some(actor) = event_actor(&data) {
+                        if actor != owner {
+                            joining = Some(actor);
+                            log!("игрок {actor} вошёл; жду загрузки");
+                        }
+                    }
+                }
+                202 => {
+                    if let (Some(actor), Some(view)) = (joining, event_int(&data, 7)) {
+                        if view / 1000 == actor {
+                            log!("игрок {actor} загрузил мир; строю стену");
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !STOP.load(Ordering::Relaxed) {
+        log!("игрок не дождался; строю стену сейчас");
+    }
+    false
+}
+
+/// Сообщения о новых игроках после постройки стены (нужен полный resync).
+fn log_room_events(g: &mut Photon, owner: u32) -> bool {
+    let mut joined = false;
+    for (mtype, data) in g.drain_backlog() {
+        if mtype != 4 || data.is_empty() {
+            continue;
+        }
+        if data[0] == 255 {
+            if let Some(actor) = event_actor(&data) {
+                if actor != owner {
+                    log!("игрок {actor} подключился; состояние мониторов обновляется");
+                    joined = true;
+                }
+            }
+        } else if data[0] == 202 {
+            if let Some(view) = event_int(&data, 7) {
+                let actor = view / 1000;
+                if actor != owner {
+                    log!("игрок {actor} закончил загрузку");
+                }
+            }
+        }
+    }
+    joined
+}
+
 pub fn run(cfg: Config) -> Result<(), String> {
     STOP.store(false, Ordering::Relaxed);
-    let n = cfg.cols * cfg.rows;
+    let n = cfg.cols.checked_mul(cfg.rows).unwrap_or(0);
     if n == 0 || n > 1000 {
         return Err(format!("bad wall size: {n} props"));
     }
     if cfg.url.is_empty() {
         return Err("no --url given".into());
+    }
+    if !cfg.fps.is_finite() || cfg.fps <= 0.0 {
+        return Err(format!("bad fps: {}", cfg.fps));
     }
     let wall_w = cfg.cols * cfg.cell_w;
     let wall_h = cfg.rows * cfg.cell_h;
@@ -118,15 +191,21 @@ pub fn run(cfg: Config) -> Result<(), String> {
         return Err(format!("auth failed rc={rc}"));
     }
     m.join_lobby();
-    m.pump(1200);
-    m.retransmit();
+    let t_lobby = Instant::now();
+    while t_lobby.elapsed() < Duration::from_millis(1200) && !STOP.load(Ordering::Relaxed) {
+        m.pump(150);
+        m.retransmit();
+    }
     let (rc, gs, token) = m.create_room(
-        &cfg.room, cfg.max_players, &cfg.password, true, cfg.mode,
+        &cfg.room, cfg.max_players, &cfg.password, false, cfg.mode,
         cfg.max_props, cfg.max_vehicles, &cfg.nickname,
     );
     log!("create rc={rc} gs={gs}");
     if rc != 0 || gs.is_empty() {
         return Err(format!("create failed rc={rc}"));
+    }
+    if STOP.load(Ordering::Relaxed) {
+        return Ok(());
     }
     drop(m);
     let (gh, gp) = match gs.rsplit_once(':') {
@@ -140,25 +219,31 @@ pub fn run(cfg: Config) -> Result<(), String> {
         return Err(format!("gs auth failed rc={rc}"));
     }
     let (rc, _, _) = g.create_room(
-        &cfg.room, cfg.max_players, &cfg.password, true, cfg.mode,
+        &cfg.room, cfg.max_players, &cfg.password, false, cfg.mode,
         cfg.max_props, cfg.max_vehicles, &cfg.nickname,
     );
     log!("gs create rc={rc}");
     if rc != 0 {
         return Err(format!("gs create failed rc={rc}"));
     }
-    let _ = g.wait_in_room(8000);
+    g.wait_in_room(8000);
     log!("in room, actor={:?}", g.actor);
-    let mut src = VideoSource::start(
-        &cfg.ffmpeg, &cfg.ytdlp, &cfg.url, wall_w, wall_h, cfg.fps,
-        cfg.start_sec, cfg.loop_input,
-    )?;
-    log!("source: {}", src.label);
-    let first = src.read_frame().ok_or("no video frames")?;
+    wait_for_client(&mut g, cfg.wait_ready_secs);
+    if STOP.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     let mut vids = Vec::with_capacity(n as usize);
-    for i in 0..n {
+    // sub_id = 801 + i должен оставаться в пределах 999 своего актора.
+    let total = n.min(cfg.max_props.max(0) as u32).min(199);
+    if total < n {
+        log!("стена ограничена: {total}/{n} панелей (view id 801..999)");
+    }
+    for i in 0..total {
         if STOP.load(Ordering::Relaxed) {
             return Ok(());
+        }
+        if let Some(reason) = g.disconnect_reason() {
+            return Err(format!("соединение потеряно: {reason}"));
         }
         let (x, y) = wall_pos(i, cfg.cols, cfg.rows);
         let vid = g.spawn_prop("Monitor", x, y, Z, 801 + i);
@@ -166,13 +251,38 @@ pub fn run(cfg: Config) -> Result<(), String> {
         vids.push(vid);
         g.keepalive(300);
     }
+    let owner = g.actor.unwrap_or(1);
+    let mut full_resync = log_room_events(&mut g, owner);
+
+    // Видео стартуем после постройки стены: иначе ffmpeg/yt-dlp 10+ секунд
+    // «стоит» в забитом пайпе и отстаёт от реального времени.
+    let mut src = VideoSource::start(
+        &cfg.ffmpeg, &cfg.ytdlp, &cfg.url, wall_w, wall_h, cfg.fps,
+        cfg.start_sec, cfg.loop_input,
+    )?;
+    log!("source: {}", src.label);
+    let mut frame = match src.read_frame() {
+        Some(f) => f,
+        None => return Err("no video frames".into()),
+    };
     let period = Duration::from_secs_f32(1.0 / cfg.fps.max(0.5));
     let end = cfg.seconds.map(|s| Instant::now() + Duration::from_secs(s));
-    let mut frame = first;
     let mut last = Instant::now();
+    let mut last_refresh = Instant::now();
+    let mut last_text = vec![String::new(); total as usize];
     let mut sent = 0u64;
     while !STOP.load(Ordering::Relaxed) && end.map_or(true, |e| Instant::now() < e) {
-        for i in 0..n {
+        if let Some(reason) = g.disconnect_reason() {
+            return Err(format!("соединение потеряно: {reason}"));
+        }
+        if last_refresh.elapsed() >= Duration::from_secs(10) {
+            full_resync = true;
+            last_refresh = Instant::now();
+            log!("периодический resync стены");
+        }
+        let sync_all = full_resync;
+        full_resync = false;
+        for i in 0..total {
             let col = i % cfg.cols;
             let row = i / cfg.cols;
             let (x, y) = wall_pos(i, cfg.cols, cfg.rows);
@@ -181,18 +291,22 @@ pub fn run(cfg: Config) -> Result<(), String> {
                 (col * cfg.cell_w) as usize, (row * cfg.cell_h) as usize,
                 cfg.cell_w, cfg.cell_h, cfg.size,
             );
-            g.monitor_sync(vids[i as usize], x, y, Z, (0.0, 1.0, 0.0, 0.0),
-                           &text, "#000000");
+            if sync_all || last_text[i as usize] != text {
+                g.monitor_sync(vids[i as usize], x, y, Z, (0.0, 1.0, 0.0, 0.0),
+                               &text, "#000000");
+                last_text[i as usize] = text;
+            }
             if i % 16 == 15 {
-                g.retransmit();
+                g.keepalive(20);
+                full_resync |= log_room_events(&mut g, owner);
             }
         }
         sent += 1;
+        g.keepalive(20);
+        full_resync |= log_room_events(&mut g, owner);
         let left = period.saturating_sub(last.elapsed());
         std::thread::sleep(left);
         last = Instant::now();
-        g.pump(5);
-        g.retransmit();
         match src.read_frame() {
             Some(f) => frame = f,
             None => break,

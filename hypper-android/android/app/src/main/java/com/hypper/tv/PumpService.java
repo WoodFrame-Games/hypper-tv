@@ -44,7 +44,9 @@ public final class PumpService extends Service {
                 .setSmallIcon(android.R.drawable.ic_menu_slideshow)
                 .setOngoing(true);
         startForeground(NOTIFY_ID, b.build());
-        return START_STICKY;
+        // START_NOT_STICKY: после убийства процесса не поднимать сервис-«призрак»
+        // с уведомлением «Комната создана», когда самой комнаты уже нет.
+        return START_NOT_STICKY;
     }
 
     @Override

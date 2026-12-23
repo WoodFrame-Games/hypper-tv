@@ -6,12 +6,60 @@ use hypper_rust::client::{Photon, HOST, PORT};
 use jni::objects::{JClass, JString};
 use jni::JNIEnv;
 use jni::JavaVM;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 static VM: OnceLock<Arc<JavaVM>> = OnceLock::new();
-static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Сколько worker-потоков сейчас живо (0 = можно стартовать новую сессию).
+static ALIVE: AtomicU32 = AtomicU32::new(0);
+/// Генератор id сессий: старый worker никогда не гасит новую сессию.
+static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
+/// Id активной сессии (0 = сессия остановлена пользователем/завершилась).
+static ACTIVE_SESSION: AtomicU64 = AtomicU64::new(0);
+
+fn session_alive(sid: u64) -> bool {
+    ACTIVE_SESSION.load(Ordering::SeqCst) == sid
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < b.len() => {
+                let hex = |c: u8| -> Option<u8> {
+                    match c {
+                        b'0'..=b'9' => Some(c - b'0'),
+                        b'a'..=b'f' => Some(c - b'a' + 10),
+                        b'A'..=b'F' => Some(c - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                match (hex(b[i + 1]), hex(b[i + 2])) {
+                    (Some(h), Some(l)) => {
+                        out.push((h << 4) | l);
+                        i += 3;
+                    }
+                    _ => {
+                        out.push(b[i]);
+                        i += 1;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 #[derive(Clone, Debug)]
 struct Cfg {
@@ -57,7 +105,9 @@ fn parse_cfg(raw: &str) -> Cfg {
         let k = it.next().unwrap_or("").trim();
         let v = it.next().unwrap_or("").trim();
         match k {
-            "room" => c.room = v.to_string(),
+            // Java шлёт room/password percent-encoded (URLEncoder), чтобы ';' и '='
+            // в пароле/имени комнаты не ломали разбор.
+            "room" => c.room = percent_decode(v),
             "cols" => c.cols = v.parse().unwrap_or(c.cols),
             "rows" => c.rows = v.parse().unwrap_or(c.rows),
             "w" => c.cell_w = v.parse().unwrap_or(c.cell_w),
@@ -66,7 +116,7 @@ fn parse_cfg(raw: &str) -> Cfg {
             "fps" => c.fps = v.parse().unwrap_or(c.fps),
             "mode" => c.mode = v.parse().unwrap_or(c.mode),
             "max" => c.max_players = v.parse().unwrap_or(c.max_players),
-            "password" => c.password = v.to_string(),
+            "password" => c.password = percent_decode(v),
             "props" => c.max_props = v.parse().unwrap_or(c.max_props),
             "vehicles" => c.max_vehicles = v.parse().unwrap_or(c.max_vehicles),
             "wait" => c.wait_ready_secs = v.parse().unwrap_or(c.wait_ready_secs),
@@ -94,7 +144,7 @@ fn parse_cfg(raw: &str) -> Cfg {
 
 /// Match Python's load gate: don't spawn until another game client has joined
 /// and emitted its own Instantiate (event 202), or the user-configured timeout.
-fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32) -> bool {
+fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32, sid: u64) -> bool {
     if timeout_secs == 0 {
         log(vm, "ожидание игрока отключено; строю стену сразу");
         return false;
@@ -109,7 +159,7 @@ fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32) -> bool 
             timeout_secs.min(300)
         ),
     );
-    while RUNNING.load(Ordering::Relaxed) && Instant::now() < deadline {
+    while session_alive(sid) && Instant::now() < deadline {
         g.keepalive(200);
         for (mtype, data) in g.drain_backlog() {
             if mtype != 4 || data.is_empty() {
@@ -139,7 +189,7 @@ fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32) -> bool 
             }
         }
     }
-    if RUNNING.load(Ordering::Relaxed) {
+    if session_alive(sid) {
         log(vm, "игрок не дождался; строю стену сейчас (поздние клиенты получат resync)");
     }
     false
@@ -326,7 +376,7 @@ fn pattern_text(idx: u32, cols: u32, w: u32, h: u32, size: u32) -> String {
     s
 }
 
-fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
+fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
     log(&vm, &format!("комната: {} ({}x{})", cfg.room, cfg.cols, cfg.rows));
 
     let mut m = match Photon::handshake(HOST, PORT) {
@@ -336,6 +386,9 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
             return;
         }
     };
+    if !session_alive(sid) {
+        return;
+    }
     let rc = m.authenticate("bc57d0403bb30f8d1deaba727cca5d23");
     log(&vm, &format!("auth rc={rc}"));
     if rc != 0 {
@@ -343,7 +396,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
     }
     m.join_lobby();
     let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(1200) && RUNNING.load(Ordering::Relaxed) {
+    while t.elapsed() < Duration::from_millis(1200) && session_alive(sid) {
         m.pump(150);
         m.retransmit();
     }
@@ -358,7 +411,13 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
         "Hypper TV",
     );
     log(&vm, &format!("create rc={rc} gs={gs}"));
-    if rc != 0 {
+    if rc != 0 || gs.is_empty() {
+        if rc == 0 {
+            log(&vm, "мастер не вернул адрес игрового сервера");
+        }
+        return;
+    }
+    if !session_alive(sid) {
         return;
     }
     // Python reference closes the Master peer before opening the GameServer
@@ -375,6 +434,9 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
             return;
         }
     };
+    if !session_alive(sid) {
+        return;
+    }
     let rc = g.authenticate_token(&token);
     log(&vm, &format!("gs auth rc={rc}"));
     if rc != 0 {
@@ -408,11 +470,11 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
         return;
     }
     log(&vm, &format!("в комнате, rc={rc} actor={:?}", g.actor));
-    if !RUNNING.load(Ordering::Relaxed) {
+    if !session_alive(sid) {
         return;
     }
-    wait_for_game_client(&mut g, &vm, cfg.wait_ready_secs);
-    if !RUNNING.load(Ordering::Relaxed) {
+    wait_for_game_client(&mut g, &vm, cfg.wait_ready_secs, sid);
+    if !session_alive(sid) {
         return;
     }
 
@@ -428,7 +490,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
                 log(&vm, &format!("видео готово ({} с), строю стену", t0.elapsed().as_secs()));
                 break;
             }
-            if !RUNNING.load(Ordering::Relaxed) {
+            if !session_alive(sid) {
                 return;
             }
             if t0.elapsed() > Duration::from_secs(180) {
@@ -462,9 +524,16 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
     );
     let (mon_w, mon_h) = (1.73f32, 1.06f32);
     let requested = cfg.cols.saturating_mul(cfg.rows);
-    let total = requested.min(cfg.max_props as u32).min(1000);
+    // sub_id = 800 + 1 + i должен оставаться в пределах 999 своего актора,
+    // иначе view id залезает в блок следующего игрока (actor*1000 + 1000+).
+    let total = requested.min(cfg.max_props as u32).min(1000).min(199);
     if total < requested {
-        log(&vm, &format!("стена ограничена лимитом: {total}/{} панелей", requested));
+        log(
+            &vm,
+            &format!(
+                "стена ограничена лимитом: {total}/{requested} панелей (view id: 801..999)"
+            ),
+        );
     }
     let width = cfg.cols as f32 * mon_w;
     let cx0 = -2.0;
@@ -493,7 +562,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
         // Python uses a 250 ms gap: a denser burst makes the client drop the
         // tail of the Instantiate stream (last wall row never appeared).
         g.keepalive(300);
-        if !RUNNING.load(Ordering::Relaxed) {
+        if !session_alive(sid) {
             return;
         }
     }
@@ -505,7 +574,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
     let mut frame: u32 = 0;
     let mut last_text = vec![String::new(); total as usize];
     let mut last_refresh = Instant::now();
-    while RUNNING.load(Ordering::Relaxed) {
+    while session_alive(sid) {
         if let Some(reason) = g.disconnect_reason() {
             let msg = format!("соединение потеряно: {reason}; останавливаю стену");
             log(&vm, &msg);
@@ -613,41 +682,79 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg) {
     log(&vm, "остановлено");
 }
 
+struct SessionGuard(u64);
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        let _ = ACTIVE_SESSION.compare_exchange(self.0, 0, Ordering::SeqCst, Ordering::SeqCst);
+        ALIVE.store(0, Ordering::SeqCst);
+    }
+}
+
+static PANIC_HOOK: Once = Once::new();
+
 #[no_mangle]
 pub extern "system" fn Java_com_hypper_tv_MainActivity_nativeStart(
     mut env: JNIEnv,
     _class: JClass,
     cfg: JString,
 ) -> jni::sys::jboolean {
+    // Второй worker поверх живого запрещён: иначе два потока строят стену
+    // с одинаковыми view id и старый гасит новую сессию.
+    if ALIVE
+        .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return 0;
+    }
     let raw: String = match env.get_string(&cfg) {
         Ok(s) => s.into(),
-        Err(_) => return 0,
+        Err(_) => {
+            ALIVE.store(0, Ordering::SeqCst);
+            return 0;
+        }
     };
     let vm = match env.get_java_vm() {
         Ok(v) => v,
-        Err(_) => return 0,
+        Err(_) => {
+            ALIVE.store(0, Ordering::SeqCst);
+            return 0;
+        }
     };
     let vm = Arc::new(vm);
     let _ = VM.set(vm.clone());
     if let Ok(mut frame) = FRAME.lock() {
         *frame = None;
     }
-    RUNNING.store(true, Ordering::Relaxed);
+    let sid = NEXT_SESSION.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_SESSION.store(sid, Ordering::SeqCst);
     let cfg = parse_cfg(&raw);
-    // панику в рабочем потоке ловим, иначе процесс падает целиком
-    std::panic::set_hook(Box::new(|info| {
-        if let Ok(mut v) = LOGS.lock() {
-            v.push(format!("ПАНИКА: {info}"));
-        }
-    }));
-    std::thread::spawn(move || {
-        let vm2 = vm.clone();
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker(vm2, cfg)));
-        if res.is_err() {
-            log(&vm, "поток остановлен из-за паники");
-        }
-        RUNNING.store(false, Ordering::Relaxed);
+    // панику в рабочем потоке ловим, иначе процесс падает целиком;
+    // хук ставим один раз, чтобы не перезаписывать глобальный на каждый старт.
+    PANIC_HOOK.call_once(|| {
+        std::panic::set_hook(Box::new(|info| {
+            if let Ok(mut v) = LOGS.lock() {
+                v.push(format!("ПАНИКА: {info}"));
+            }
+        }));
     });
+    let spawned = std::thread::Builder::new()
+        .name("hypper-worker".into())
+        .spawn(move || {
+            let _guard = SessionGuard(sid);
+            let vm2 = vm.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                worker(vm2, cfg, sid)
+            }));
+            if res.is_err() {
+                log(&vm, "поток остановлен из-за паники");
+            }
+        });
+    if spawned.is_err() {
+        ACTIVE_SESSION.store(0, Ordering::SeqCst);
+        ALIVE.store(0, Ordering::SeqCst);
+        return 0;
+    }
     1
 }
 
@@ -656,7 +763,8 @@ pub extern "system" fn Java_com_hypper_tv_MainActivity_nativeIsRunning(
     _env: JNIEnv,
     _class: JClass,
 ) -> jni::sys::jboolean {
-    if RUNNING.load(Ordering::Relaxed) {
+    // true, пока жив хоть один worker (в том числе завершающийся после «Стоп»).
+    if ALIVE.load(Ordering::SeqCst) != 0 {
         1
     } else {
         0
@@ -674,7 +782,7 @@ pub extern "system" fn Java_com_hypper_tv_MainActivity_nativePushFrame(
     if w <= 0 || h <= 0 {
         return;
     }
-    if !RUNNING.load(Ordering::Relaxed) {
+    if ACTIVE_SESSION.load(Ordering::SeqCst) == 0 {
         return;
     }
     if let Ok(bytes) = env.convert_byte_array(&data) {
@@ -709,5 +817,7 @@ pub extern "system" fn Java_com_hypper_tv_MainActivity_nativeStop(
     _env: JNIEnv,
     _class: JClass,
 ) {
-    RUNNING.store(false, Ordering::Relaxed);
+    // Снимаем активную сессию; worker увидит это на ближайшей проверке
+    // session_alive() и завершится, не трогая следующую сессию.
+    ACTIVE_SESSION.store(0, Ordering::SeqCst);
 }

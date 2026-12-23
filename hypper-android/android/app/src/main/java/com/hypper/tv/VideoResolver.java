@@ -66,8 +66,16 @@ public final class VideoResolver {
     /** Возвращает список кандидатов в порядке предпочтения (первый — лучший). */
     public static List<Candidate> resolve(String input, Log log) {
         List<Candidate> out = new ArrayList<>();
-        String videoId = youTubeId(input);
+        String s = input == null ? "" : input.trim();
+        boolean looksYouTube = s.contains("youtu");
+        String videoId = youTubeId(s);
         if (videoId == null) {
+            if (looksYouTube) {
+                // Ссылка на YouTube без ID ролика (плейлист/канал/страница):
+                // качать её как «прямой mp4» бессмысленно — придёт HTML.
+                log.line("YouTube: не удалось извлечь ID ролика из ссылки");
+                return out;
+            }
             log.line("ссылка прямая, качаю как есть");
             out.add(new Candidate(input, "Mozilla/5.0", "прямая ссылка"));
             return out;
@@ -278,8 +286,13 @@ public final class VideoResolver {
         }
         try (InputStream in = new FileInputStream(marker)) {
             byte[] bytes = new byte[(int) Math.min(marker.length(), 8192)];
-            int n = in.read(bytes);
-            String saved = n <= 0 ? "" : new String(bytes, 0, n, "UTF-8");
+            int total = 0;
+            int n;
+            while (total < bytes.length
+                    && (n = in.read(bytes, total, bytes.length - total)) > 0) {
+                total += n;
+            }
+            String saved = total <= 0 ? "" : new String(bytes, 0, total, "UTF-8");
             if (saved.equals(source.trim())) {
                 log.line("видео: использую кэш (" + (dst.length() / 1048576) + " МБ)");
                 return dst;
@@ -293,107 +306,173 @@ public final class VideoResolver {
     /**
      * Скачивает поток в файл в кэше, читая блоками с явными диапазонами:
      * без Range сервер отвечает 403.
-     * Возвращает null, если файл слишком большой или не скачался.
+     * Возвращает null, если файл слишком большой или скачался не полностью.
      */
-    public static File download(Candidate cand, File dir, long maxBytes, String source, Log log) {
+    public static File download(Candidate cand, File dir, long maxBytes, String source, Log log,
+                                int gen) {
         File tmp = new File(dir, "stream.mp4.part");
         File dst = new File(dir, "stream.mp4");
         final long chunk = 2L * 1024 * 1024;
         long pos = 0;
         long total = -1;
         long nextLog = 8L * 1024 * 1024;
-        try (OutputStream os = new FileOutputStream(tmp)) {
-            byte[] buf = new byte[65536];
-            while (true) {
-                HttpURLConnection c = null;
-                try {
-                    c = (HttpURLConnection) new URL(cand.url).openConnection();
-                    c.setConnectTimeout(15000);
-                    c.setReadTimeout(30000);
-                    c.setRequestProperty("User-Agent", cand.userAgent);
-                    c.setRequestProperty("Referer", "https://www.youtube.com/");
-                    c.setRequestProperty("Range", "bytes=" + pos + "-" + (pos + chunk - 1));
-                    int code = c.getResponseCode();
-                    if (code != 200 && code != 206) {
-                        log.line("загрузка: HTTP " + code + " на байте " + pos);
+        final byte[] buf = new byte[65536];
+        try {
+            if (tmp.exists()) {
+                tmp.delete();
+            }
+            try (OutputStream os = new FileOutputStream(tmp)) {
+                boolean complete = false;
+                boolean fullBodyRead = false;
+                while (true) {
+                    if (!MainActivity.isPumping(gen) || !MainActivity.isWorkerRunning()) {
+                        log.line("загрузка: отменено (поток комнаты завершён)");
                         return null;
                     }
-                    if (total < 0) {
-                        total = parseTotal(c.getHeaderField("Content-Range"),
-                                c.getContentLengthLong());
-                        if (total > maxBytes) {
-                            log.line("загрузка: файл " + (total / 1048576)
-                                    + " МБ — больше лимита, играю потоком");
+                    HttpURLConnection c = null;
+                    try {
+                        c = openFollowing(cand.url, cand.userAgent,
+                                "bytes=" + pos + "-" + (pos + chunk - 1));
+                        int code = c.getResponseCode();
+                        if (code == 200 && pos > 0) {
+                            // Сервер игнорирует Range и отдал файл целиком с начала.
+                            // Это безопасно только если первая порция уже была
+                            // полным телом (200 с байта 0), иначе файл обрезан.
+                            if (fullBodyRead) {
+                                complete = true;
+                                break;
+                            }
+                            log.line("загрузка: сервер не поддерживает Range, файл неполный");
                             return null;
                         }
-                        if (total > 0) {
-                            log.line("загрузка: всего " + (total / 1048576) + " МБ");
+                        if (code != 200 && code != 206) {
+                            log.line("загрузка: HTTP " + code + " на байте " + pos);
+                            return null;
+                        }
+                        if (code == 200 && pos == 0) {
+                            fullBodyRead = true;
+                        }
+                        if (total < 0) {
+                            total = parseTotal(c.getHeaderField("Content-Range"),
+                                    c.getContentLengthLong());
+                            if (total > maxBytes) {
+                                log.line("загрузка: файл " + (total / 1048576)
+                                        + " МБ — больше лимита, играю потоком");
+                                return null;
+                            }
+                            if (total > 0) {
+                                log.line("загрузка: всего " + (total / 1048576) + " МБ");
+                            }
+                        }
+                        InputStream in = c.getInputStream();
+                        int n;
+                        long got = 0;
+                        try {
+                            while ((n = in.read(buf)) > 0) {
+                                os.write(buf, 0, n);
+                                pos += n;
+                                got += n;
+                                if (pos > maxBytes) {
+                                    log.line("загрузка: превышен лимит");
+                                    return null;
+                                }
+                                if (pos >= nextLog) {
+                                    log.line("загрузка: " + (pos / 1048576) + " МБ"
+                                            + (total > 0 ? " из " + (total / 1048576) : ""));
+                                    nextLog += 8L * 1024 * 1024;
+                                }
+                                if (!MainActivity.isPumping(gen) || !MainActivity.isWorkerRunning()) {
+                                    log.line("загрузка: отменено (поток комнаты завершён)");
+                                    return null;
+                                }
+                            }
+                        } finally {
+                            in.close();
+                        }
+                        if (got == 0) {
+                            // Соединение закрылось без новых байтов.
+                            break;
+                        }
+                    } finally {
+                        if (c != null) {
+                            c.disconnect();
                         }
                     }
-                    InputStream in = c.getInputStream();
-                    int n;
-                    long got = 0;
-                    while ((n = in.read(buf)) > 0) {
-                        os.write(buf, 0, n);
-                        pos += n;
-                        got += n;
-                        if (pos > maxBytes) {
-                            log.line("загрузка: превышен лимит");
-                            return null;
-                        }
-                        if (pos >= nextLog) {
-                            log.line("загрузка: " + (pos / 1048576) + " МБ"
-                                    + (total > 0 ? " из " + (total / 1048576) : ""));
-                            nextLog += 8L * 1024 * 1024;
-                        }
-                        if (!MainActivity.isPumping() || !MainActivity.isWorkerRunning()) {
-                            log.line("загрузка: отменено (поток комнаты завершён)");
-                            return null;
-                        }
-                    }
-                    in.close();
-                    if (got == 0) {
+                    if (total > 0 && pos >= total) {
+                        complete = true;
                         break;
                     }
-                } finally {
-                    if (c != null) {
-                        c.disconnect();
-                    }
                 }
-                if (total > 0 && pos >= total) {
-                    break;
+                if (total > 0 && pos < total) {
+                    log.line("загрузка: оборвалась на " + pos + " из " + total
+                            + " байт — файл неполный");
+                    return null;
+                }
+                if (!complete && total <= 0 && pos <= 0) {
+                    return null;
+                }
+                log.line("загрузка: готово " + (pos / 1024) + " КБ");
+                if (pos < 65536) {
+                    return null;
                 }
             }
-            log.line("загрузка: готово " + (pos / 1024) + " КБ");
-            if (pos < 65536) {
+            if (dst.exists() && !dst.delete()) {
+                log.line("загрузка: не смог переписать кэш");
+            }
+            if (!tmp.renameTo(dst)) {
+                log.line("загрузка: не смог переименовать файл");
                 return null;
             }
+            File markerTmp = new File(dir, "stream.source.part");
+            File marker = new File(dir, "stream.source");
+            try (OutputStream out = new FileOutputStream(markerTmp)) {
+                out.write(source.trim().getBytes("UTF-8"));
+            } catch (Throwable e) {
+                log.line("кэш: не удалось сохранить источник: " + e);
+                return dst;
+            }
+            if (marker.exists()) {
+                marker.delete();
+            }
+            if (!markerTmp.renameTo(marker)) {
+                log.line("кэш: не удалось сохранить метку источника");
+            }
+            return dst;
         } catch (Throwable e) {
             log.line("загрузка: ошибка " + e);
+            tmp.delete();
             return null;
         }
-        if (dst.exists() && !dst.delete()) {
-            log.line("загрузка: не смог переписать кэш");
+    }
+
+    /**
+     * HttpURLConnection не следует редиректам между http и https, поэтому
+     * 301/302/303/307/308 обрабатываем вручную (до 5 переходов).
+     */
+    private static HttpURLConnection openFollowing(String url, String userAgent, String range)
+            throws Exception {
+        String current = url;
+        for (int hop = 0; hop < 5; hop++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(current).openConnection();
+            c.setInstanceFollowRedirects(false);
+            c.setConnectTimeout(15000);
+            c.setReadTimeout(30000);
+            c.setRequestProperty("User-Agent", userAgent);
+            c.setRequestProperty("Referer", "https://www.youtube.com/");
+            c.setRequestProperty("Range", range);
+            int code = c.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = c.getHeaderField("Location");
+                c.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new java.io.IOException("redirect without Location");
+                }
+                current = new URL(new URL(current), loc).toString();
+                continue;
+            }
+            return c;
         }
-        if (!tmp.renameTo(dst)) {
-            log.line("загрузка: не смог переименовать файл");
-            return null;
-        }
-        File markerTmp = new File(dir, "stream.source.part");
-        File marker = new File(dir, "stream.source");
-        try (OutputStream out = new FileOutputStream(markerTmp)) {
-            out.write(source.trim().getBytes("UTF-8"));
-        } catch (Throwable e) {
-            log.line("кэш: не удалось сохранить источник: " + e);
-            return dst;
-        }
-        if (marker.exists()) {
-            marker.delete();
-        }
-        if (!markerTmp.renameTo(marker)) {
-            log.line("кэш: не удалось сохранить метку источника");
-        }
-        return dst;
+        throw new java.io.IOException("too many redirects");
     }
 
     private static long parseTotal(String contentRange, long contentLength) {

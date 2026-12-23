@@ -1,10 +1,10 @@
-//! Фотон-клиент 0.5.0.9: UDP (EnetPeer), фрагментация, ACK, ретрансмит.
+//! Фотон-клиент 0.5.1.1: UDP (EnetPeer), фрагментация, ACK, ретрансмит.
 
 use crate::proto::{build_op, room_props, Val};
 use hmac::{Hmac, Mac};
 use rand::Rng;
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::UdpSocket;
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 pub const HOST: &str = "82.158.120.189";
 pub const PORT: u16 = 5055;
 pub const APP_ID: &str = "b6c0c507-d9ea-4e0b-ae1a-930bd1240323";
-pub const APP_VER: &str = "0.5.0.9";
+pub const APP_VER: &str = "0.5.1.1";
 pub const CLIENT_VER: &str = "4.1.8.23";
 pub const SECRET: &[u8] = &[
     0x5f, 0xbe, 0x71, 0x0f, 0xbd, 0x13, 0xfc, 0xf3, 0x32, 0x38, 0x8f, 0xe3, 0xda, 0xc4, 0x52, 0xb5,
@@ -46,6 +46,13 @@ struct Pending {
     tries: u8,
 }
 
+struct FragBuf {
+    total: usize,
+    parts: Vec<Option<Vec<u8>>>,
+    got: usize,
+    at: Instant,
+}
+
 pub struct Photon {
     sock: UdpSocket,
     peer_id: u16,
@@ -58,6 +65,8 @@ pub struct Photon {
     pub debug: bool,
     pub actor: Option<u32>,
     disconnect: Option<String>,
+    seen: HashMap<u8, HashSet<u32>>,
+    frags: HashMap<u32, FragBuf>,
 }
 
 impl Photon {
@@ -77,9 +86,28 @@ impl Photon {
         v
     }
 
+    /// Отправляет команды, регистрируя новые reliable в `pending`.
+    /// Уже известные seq не перезаписываются, чтобы не сбрасывать счётчик попыток.
     fn send_cmds(&mut self, cmds: Vec<Vec<u8>>) {
         // After a server-side Disconnect there is no point in flooding a dead
         // socket; the wall loop checks disconnect_reason() and stops.
+        if self.disconnect.is_some() {
+            return;
+        }
+        for c in &cmds {
+            if c.len() >= 12 && c[2] == 1 {
+                let seq = u32::from_be_bytes([c[8], c[9], c[10], c[11]]);
+                self.pending.entry(seq).or_insert_with(|| Pending {
+                    cmd: c.clone(),
+                    at: Instant::now(),
+                    tries: 0,
+                });
+            }
+        }
+        self.send_raw(&cmds);
+    }
+
+    fn send_raw(&self, cmds: &[Vec<u8>]) {
         if self.disconnect.is_some() {
             return;
         }
@@ -89,16 +117,8 @@ impl Photon {
         pkt.push(cmds.len() as u8);
         pkt.extend_from_slice(&self.ms().to_be_bytes());
         pkt.extend_from_slice(&self.challenge.to_be_bytes());
-        for (i, c) in cmds.iter().enumerate() {
-            if c.len() >= 12 && c[2] == 1 {
-                let seq = u32::from_be_bytes([c[8], c[9], c[10], c[11]]);
-                self.pending.insert(
-                    seq,
-                    Pending { cmd: c.clone(), at: Instant::now(), tries: 0 },
-                );
-            }
+        for c in cmds {
             pkt.extend_from_slice(c);
-            let _ = i;
         }
         if self.debug {
             println!(">> {}", hex::encode_upper(&pkt));
@@ -136,10 +156,13 @@ impl Photon {
             debug: std::env::var("HYPPER_RUST_DEBUG").is_ok(),
             actor: None,
             disconnect: None,
+            seen: HashMap::new(),
+            frags: HashMap::new(),
         };
         let cmd = p.command(T_CONNECT, 255, 1, 1, CONNECT_PAYLOAD);
         p.send_cmds(vec![cmd]);
         for _ in 0..8 {
+            p.retransmit();
             for (ctype, payload) in p.pump(1200) {
                 if ctype == T_VERIFY && payload.len() >= 2 {
                     p.peer_id = u16::from_le_bytes([payload[0], payload[1]]);
@@ -195,55 +218,49 @@ impl Photon {
         }
     }
 
-    pub fn pump(&mut self, timeout_ms: u64) -> Vec<(u8, Vec<u8>)> {
-        let mut raw = [0u8; 65535];
+    /// Обрабатывает один UDP-пакет: разбирает команды, шлёт ACK,
+    /// дедуплицирует reliable, собирает фрагменты, отдаёт события в `out`.
+    fn handle_packet(&mut self, raw: &[u8], out: &mut Vec<(u8, Vec<u8>)>) {
+        let n = raw.len();
+        if n < 12 {
+            return;
+        }
+        let sent_ms = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let count = raw[3];
+        let mut off = 12usize;
         let mut items: Vec<(u8, u8, u8, u32, Vec<u8>)> = Vec::new();
-        let mut out = std::mem::take(&mut self.backlog);
-        let mut sent_ms = 0u32;
-        if let Ok(n) = self.sock.recv(&mut raw) {
-            if self.debug {
-                println!("<< {}", hex::encode_upper(&raw[..n]));
+        for _ in 0..count {
+            if off + 12 > n {
+                break;
             }
-            if n >= 12 {
-                sent_ms = u32::from_be_bytes([raw[4], raw[5], raw[6], raw[7]]);
-                let count = raw[3];
-                let mut off = 12usize;
-                for _ in 0..count {
-                    if off + 12 > n {
-                        break;
-                    }
-                    let ctype = raw[off];
-                    let ch = raw[off + 1];
-                    let fl = raw[off + 2];
-                    let size = u32::from_be_bytes([
-                        raw[off + 4],
-                        raw[off + 5],
-                        raw[off + 6],
-                        raw[off + 7],
-                    ]) as usize;
-                    let seq = u32::from_be_bytes([
-                        raw[off + 8],
-                        raw[off + 9],
-                        raw[off + 10],
-                        raw[off + 11],
-                    ]);
-                    if size < 12 {
-                        break;
-                    }
-                    let end = (off + size).min(n);
-                    let payload = raw[off + 12..end].to_vec();
-                    items.push((ctype, ch, fl, seq, payload));
-                    off += size;
-                }
+            let ctype = raw[off];
+            let ch = raw[off + 1];
+            let fl = raw[off + 2];
+            let size = u32::from_be_bytes([
+                raw[off + 4],
+                raw[off + 5],
+                raw[off + 6],
+                raw[off + 7],
+            ]) as usize;
+            let seq = u32::from_be_bytes([
+                raw[off + 8],
+                raw[off + 9],
+                raw[off + 10],
+                raw[off + 11],
+            ]);
+            if size < 12 {
+                break;
             }
-        } else {
-            let _ = timeout_ms;
+            let end = (off + size).min(n);
+            let payload = raw[off + 12..end].to_vec();
+            items.push((ctype, ch, fl, seq, payload));
+            off += size;
         }
         if items.is_empty() {
-            return out;
+            return;
         }
         self.ack(&items, sent_ms);
-        for (ctype, _ch, _fl, seq, payload) in items {
+        for (ctype, ch, _fl, seq, payload) in items {
             if ctype == T_ACK {
                 if payload.len() >= 4 {
                     let acked = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -257,6 +274,7 @@ impl Photon {
                 self.disconnect = Some(format!(
                     "сервер разорвал соединение (Disconnect, код 0x{code:02X})"
                 ));
+                self.pending.clear();
                 continue;
             }
             if ctype == T_VERIFY {
@@ -266,9 +284,130 @@ impl Photon {
             if ctype != T_RELIABLE && ctype != T_FRAGMENT {
                 continue;
             }
-            let _ = seq;
-            if payload.len() >= 2 && payload[0] == 0xf3 {
-                out.push((payload[1], payload[2..].to_vec()));
+            // Дедупликация reliable по (канал, seq): ретрансмит сервера
+            // не должен доставлять одно событие дважды.
+            if seq != 0 {
+                let seen = self.seen.entry(ch).or_default();
+                if !seen.insert(seq) {
+                    continue;
+                }
+                // Ограничиваем память: старые seq уже не придут.
+                if seen.len() > 4096 {
+                    let min_keep = seq.saturating_sub(2048);
+                    seen.retain(|&s| s >= min_keep);
+                }
+            }
+            if ctype == T_FRAGMENT {
+                if let Some(full) = self.reassemble(ch, &payload) {
+                    self.push_reliable(&full, out);
+                }
+            } else {
+                self.push_reliable(&payload, out);
+            }
+        }
+    }
+
+    fn push_reliable(&self, payload: &[u8], out: &mut Vec<(u8, Vec<u8>)>) {
+        if payload.len() >= 2 && payload[0] == 0xf3 {
+            out.push((payload[1], payload[2..].to_vec()));
+        }
+    }
+
+    /// Сборка входящих T_FRAGMENT: [startSeq][count][index 1..count][total][offset][chunk].
+    fn reassemble(&mut self, _ch: u8, payload: &[u8]) -> Option<Vec<u8>> {
+        if payload.len() < 20 {
+            return None;
+        }
+        let be = |o: usize| -> u32 {
+            u32::from_be_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]])
+        };
+        let start = be(0);
+        let count = be(4) as usize;
+        let index = be(8) as usize;
+        let total = be(12) as usize;
+        let offset = be(16) as usize;
+        let chunk = &payload[20..];
+        if count == 0 || count > 4096 || index == 0 || index > count {
+            return None;
+        }
+        if total == 0 || total > 8 * 1024 * 1024 || offset + chunk.len() > total {
+            return None;
+        }
+        if self.frags.len() > 64 {
+            let now = Instant::now();
+            self.frags.retain(|_, f| now.duration_since(f.at) < Duration::from_secs(10));
+        }
+        let buf = self.frags.entry(start).or_insert_with(|| FragBuf {
+            total,
+            parts: vec![None; count],
+            got: 0,
+            at: Instant::now(),
+        });
+        if buf.total != total || buf.parts.len() != count {
+            return None;
+        }
+        if buf.parts[index - 1].is_none() {
+            buf.parts[index - 1] = Some(chunk.to_vec());
+            buf.got += 1;
+        }
+        if buf.got != count {
+            return None;
+        }
+        let buf = self.frags.remove(&start)?;
+        let mut full = vec![0u8; total];
+        let mut pos = 0usize;
+        for part in buf.parts {
+            let part = part?;
+            if pos + part.len() > total {
+                return None;
+            }
+            full[pos..pos + part.len()].copy_from_slice(&part);
+            pos += part.len();
+        }
+        if pos != total {
+            return None;
+        }
+        Some(full)
+    }
+
+    pub fn pump(&mut self, timeout_ms: u64) -> Vec<(u8, Vec<u8>)> {
+        let mut out = std::mem::take(&mut self.backlog);
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1));
+        let mut raw = [0u8; 65535];
+        let mut got_any = false;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            // Первый пакет ждём до дедлайна, остальные из пачки забираем
+            // с коротким таймаутом, чтобы не сидеть до конца таймаута.
+            let wait = if got_any {
+                Duration::from_millis(1)
+            } else {
+                (deadline - now).max(Duration::from_millis(1))
+            };
+            let _ = self.sock.set_read_timeout(Some(wait));
+            match self.sock.recv(&mut raw) {
+                Ok(n) => {
+                    got_any = true;
+                    if self.debug {
+                        println!("<< {}", hex::encode_upper(&raw[..n]));
+                    }
+                    self.handle_packet(&raw[..n], &mut out);
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(_) => {
+                    if got_any {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
         }
         out
@@ -280,21 +419,35 @@ impl Photon {
     }
 
     pub fn retransmit(&mut self) {
+        if self.disconnect.is_some() {
+            self.pending.clear();
+            return;
+        }
         let now = Instant::now();
         let mut again = Vec::new();
-        for (_seq, p) in self.pending.iter_mut() {
+        let mut expired = Vec::new();
+        for (seq, p) in self.pending.iter_mut() {
             if now.duration_since(p.at) < Duration::from_millis(350) {
                 continue;
             }
             if p.tries >= 8 {
+                expired.push(*seq);
                 continue;
             }
             p.tries += 1;
             p.at = now;
             again.push(p.cmd.clone());
         }
+        for seq in expired {
+            self.pending.remove(&seq);
+        }
+        // send_raw, а не send_cmds: иначе запись в pending перезапишется с tries=0.
         for c in again {
-            self.send_cmds(vec![c]);
+            self.send_raw(&[c]);
+        }
+        if self.frags.len() > 64 {
+            let now = Instant::now();
+            self.frags.retain(|_, f| now.duration_since(f.at) < Duration::from_secs(10));
         }
     }
 
@@ -323,6 +476,7 @@ impl Photon {
         );
         self.send_op(op);
         for _ in 0..10 {
+            self.retransmit();
             for (mtype, data) in self.pump(900) {
                 if mtype == 3 && !data.is_empty() && data[0] == 230 && data.len() >= 3 {
                     return i16::from_le_bytes([data[1], data[2]]) as i32;
@@ -370,6 +524,7 @@ impl Photon {
         let op = build_op(227, &params);
         self.send_op(op);
         for _ in 0..12 {
+            self.retransmit();
             for (mtype, data) in self.pump(1200) {
                 if mtype == 4 && !data.is_empty() {
                     if data[0] == 255 && self.actor.is_none() {
@@ -440,10 +595,60 @@ fn skip_value(data: &[u8], p: &mut usize, t: u8) {
         }
         0x03 | 0x0b | 0x0c | 0x22 => *p += 1,
         0x0d | 0x0e => *p += 2,
+        0x05 => *p += 4, // float32 (big-endian)
         0x1b | 0x1c | 0x1e | 0x08 | 0x00 => {}
+        0x79 => {
+            // byte[]: varint length + bytes
+            let l = crate::proto::read_varint(data, p) as usize;
+            *p = (*p + l).min(data.len());
+        }
+        0x17 => {
+            // array: count + [type][value]*
+            let n = crate::proto::read_varint(data, p);
+            for _ in 0..n.min(4096) {
+                let vt = *data.get(*p).unwrap_or(&0);
+                *p += 1;
+                skip_value(data, p, vt);
+            }
+            *p = (*p).min(data.len());
+        }
         0x15 => {
-            // хештаблица: count + ключи/значения (грубо, до конца не разбираем)
+            // хештаблица: count + (key, value)*; ключ — byte (0x03) или string (0x07)
+            let n = crate::proto::read_varint(data, p);
+            for _ in 0..n.min(4096) {
+                let kt = *data.get(*p).unwrap_or(&0);
+                *p += 1;
+                match kt {
+                    0x03 => *p += 1,
+                    0x07 => {
+                        let kl = crate::proto::read_varint(data, p) as usize;
+                        *p = (*p + kl).min(data.len());
+                    }
+                    _ => return,
+                }
+                let vt = *data.get(*p).unwrap_or(&0);
+                *p += 1;
+                skip_value(data, p, vt);
+            }
+            *p = (*p).min(data.len());
+        }
+        0x14 => {
+            // dictionary: [keyType][key][valueCount] + (key, value)*
+            let kt = *data.get(*p).unwrap_or(&0);
             *p += 1;
+            if kt == 0x07 {
+                let kl = crate::proto::read_varint(data, p) as usize;
+                *p = (*p + kl).min(data.len());
+            }
+            let n = crate::proto::read_varint(data, p);
+            for _ in 0..n.min(4096) {
+                let kl = crate::proto::read_varint(data, p) as usize;
+                *p = (*p + kl).min(data.len());
+                let vt = *data.get(*p).unwrap_or(&0);
+                *p += 1;
+                skip_value(data, p, vt);
+            }
+            *p = (*p).min(data.len());
         }
         0x47 => {
             let n = crate::proto::read_varint(data, p);
@@ -551,6 +756,7 @@ impl Photon {
         let op = build_op(230, &[(221, Val::Str(token.to_string()))]);
         self.send_op(op);
         for _ in 0..10 {
+            self.retransmit();
             for (mtype, data) in self.pump(900) {
                 if mtype == 3 && !data.is_empty() && data[0] == 230 && data.len() >= 3 {
                     return i16::from_le_bytes([data[1], data[2]]) as i32;
@@ -562,11 +768,19 @@ impl Photon {
 
     /// Ждём событие входа в комнату (event 255) и берём actorNr.
     pub fn wait_in_room(&mut self, timeout_ms: u64) -> Option<u32> {
-        let steps = timeout_ms / 200;
-        for _ in 0..steps {
-            for (mtype, data) in self.pump(200) {
-                self.retransmit();
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            self.retransmit();
+            if self.last_ping.elapsed() >= Duration::from_secs(2) {
                 self.ping();
+                self.last_ping = Instant::now();
+            }
+            for (mtype, data) in self.pump(200) {
+                // События, пришедшие до старта стены, сохраняем в backlog,
+                // чтобы ожидание игрока (255/202) их не потеряло.
+                if mtype == 4 && !data.is_empty() {
+                    self.backlog.push((mtype, data.clone()));
+                }
                 if mtype == 4 && !data.is_empty() && data[0] == 255 {
                     let params = parse_params(&[0, 0, 0, 0, 0, data[1], 0]);
                     let _ = params;
@@ -702,25 +916,34 @@ impl Photon {
         view_id
     }
 
-    /// Держим соединение: короткий таймаут чтения, пинг каждые ~2 с.
+    /// Держим соединение: короткие таймауты чтения, пинг каждые ~2 с.
     pub fn keepalive(&mut self, ms: u64) {
-        let _ = self
-            .sock
-            .set_read_timeout(Some(std::time::Duration::from_millis(20)));
-        // Always poll at least once. Flooring made keepalive(6) do zero reads,
-        // so frame events were never ACKed or retransmitted.
-        let steps = ms.div_ceil(20).max(1);
-        for _ in 0..steps {
+        let start = Instant::now();
+        let total = Duration::from_millis(ms);
+        loop {
+            let tick = Instant::now();
+            // pump сам выставляет таймаут чтения (timeout_ms), поэтому
+            // предыдущий 20-мс таймаут сокета больше не «залипает».
             for (mtype, data) in self.pump(20) {
                 if mtype == 4 {
                     self.backlog.push((mtype, data));
                 }
             }
             self.retransmit();
-        }
-        if self.last_ping.elapsed() >= Duration::from_secs(2) {
-            self.ping();
-            self.last_ping = Instant::now();
+            if self.last_ping.elapsed() >= Duration::from_secs(2) {
+                self.ping();
+                self.last_ping = Instant::now();
+            }
+            if start.elapsed() >= total {
+                break;
+            }
+            // Если пакеты шли непрерывно, pump вернулся сразу — добираем
+            // остаток тика, чтобы keepalive(300) реально держал ~300 мс.
+            let spent_tick = tick.elapsed();
+            let tick_len = Duration::from_millis(20);
+            if spent_tick < tick_len {
+                std::thread::sleep(tick_len - spent_tick);
+            }
         }
     }
 }

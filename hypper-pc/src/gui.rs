@@ -102,6 +102,10 @@ impl eframe::App for App {
                 ui.add(egui::TextEdit::singleline(&mut self.start_text).desired_width(70.0));
                 ui.label("");
                 ui.end_row();
+                ui.label("Ждать игрока, с (0 = сразу)");
+                ui.add(egui::DragValue::new(&mut self.cfg.wait_ready_secs).range(0..=300));
+                ui.label("");
+                ui.end_row();
                 ui.label("Зациклить видео");
                 ui.checkbox(&mut self.cfg.loop_input, "");
                 ui.label("");
@@ -135,19 +139,45 @@ impl eframe::App for App {
 
 impl App {
     fn start(&mut self) {
+        let seconds_trim = self.seconds_text.trim();
+        if !seconds_trim.is_empty() {
+            match seconds_trim.parse::<u64>() {
+                Ok(v) => self.cfg.seconds = Some(v),
+                Err(_) => {
+                    core::emit(format!("ошибка: «Секунд» — не целое число: {seconds_trim}"));
+                    return;
+                }
+            }
+        } else {
+            self.cfg.seconds = None;
+        }
+        let start_trim = self.start_text.trim();
+        if !start_trim.is_empty() {
+            match start_trim.parse::<f32>() {
+                Ok(v) if v.is_finite() && v >= 0.0 => self.cfg.start_sec = v,
+                _ => {
+                    core::emit(format!(
+                        "ошибка: «Начать с секунды» — не число >= 0: {start_trim}"
+                    ));
+                    return;
+                }
+            }
+        } else {
+            self.cfg.start_sec = 0.0;
+        }
         core::STOP.store(false, Ordering::Relaxed);
-        self.cfg.seconds = self.seconds_text.trim().parse::<u64>().ok();
-        self.cfg.start_sec = self.start_text.trim().parse::<f32>().unwrap_or(0.0);
         *self.running.lock().unwrap() = true;
         let cfg = self.cfg.clone();
         let running = self.running.clone();
         std::thread::spawn(move || {
-            let res = core::run(cfg);
-            core::emit(match res {
-                Ok(()) => "готово".to_string(),
-                Err(e) => format!("ошибка: {e}"),
-            });
-            *running.lock().unwrap() = false;
+            // Паника в worker'е не должна оставлять GUI навсегда в «работает».
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core::run(cfg)));
+            match res {
+                Ok(Ok(())) => core::emit("готово".to_string()),
+                Ok(Err(e)) => core::emit(format!("ошибка: {e}")),
+                Err(_) => core::emit("ошибка: паника в рабочем потоке".to_string()),
+            }
+            *running.lock().unwrap_or_else(|e| e.into_inner()) = false;
         });
     }
 }
