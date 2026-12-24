@@ -39,13 +39,17 @@ public final class VideoResolver {
         public final long contentLength;
         /** True if url is an HLS master playlist (m3u8). */
         public final boolean hls;
+        /** Video duration in seconds (for HLS variant size estimation, 0 = unknown). */
+        public final long durationSec;
 
-        Candidate(String url, String userAgent, String label, long contentLength, boolean hls) {
+        Candidate(String url, String userAgent, String label, long contentLength, boolean hls,
+                  long durationSec) {
             this.url = url;
             this.userAgent = userAgent;
             this.label = label;
             this.contentLength = contentLength;
             this.hls = hls;
+            this.durationSec = durationSec;
         }
     }
 
@@ -65,6 +69,11 @@ public final class VideoResolver {
     private static final String VISIONOS_UA =
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 "
                     + "(KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+    /** Second HLS fallback client (H.264/mp4a only, returns hlsManifestUrl). */
+    private static final String PRODUCER_VER = "0.147.945";
+    private static final String PRODUCER_UA =
+            "com.google.ios.youtubeproducer/" + PRODUCER_VER
+                    + " (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
 
     private static final String PLAYER_URL =
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -96,11 +105,11 @@ public final class VideoResolver {
             }
             if (lower.contains(".m3u8")) {
                 log.line("direct HLS link");
-                out.add(new Candidate(input, "Mozilla/5.0", "direct hls", 0, true));
+                out.add(new Candidate(input, "Mozilla/5.0", "direct hls", 0, true, 0));
                 return out;
             }
             log.line("direct link, downloading as is");
-            out.add(new Candidate(input, "Mozilla/5.0", "direct link", 0, false));
+            out.add(new Candidate(input, "Mozilla/5.0", "direct link", 0, false, 0));
             return out;
         }
         log.line("YouTube id: " + videoId + " - resolving direct stream");
@@ -110,12 +119,14 @@ public final class VideoResolver {
         List<Candidate> muxed = new ArrayList<>();
         List<Candidate> adaptive = new ArrayList<>();
         List<Candidate> hls = new ArrayList<>();
-        String visitorData = null;
-        for (String client : new String[]{"android", "ios", "visionos"}) {
+        // visitorData from the watch page first: the player API is less likely
+        // to answer LOGIN_REQUIRED ("confirm you're not a bot") when it is sent.
+        String visitorData = fetchVisitorData(videoId, log);
+        long durationSec = 0;
+        boolean botCheck = false;
+        for (String client : new String[]{"android", "ios", "visionos", "ios_producer"}) {
             try {
-                if ("visionos".equals(client) && visitorData == null) {
-                    visitorData = fetchVisitorData(videoId, log);
-                }
+                boolean hlsClient = "visionos".equals(client) || "ios_producer".equals(client);
                 String body = playerResponse(videoId, client, visitorData, log);
                 if (body == null) {
                     continue;
@@ -128,22 +139,34 @@ public final class VideoResolver {
                         visitorData = vd;
                     }
                 }
+                JSONObject vdet = j.optJSONObject("videoDetails");
+                if (vdet != null) {
+                    long d = vdet.optLong("lengthSeconds", 0);
+                    if (d > 0) {
+                        durationSec = d;
+                    }
+                }
                 JSONObject ps = j.optJSONObject("playabilityStatus");
                 String status = ps == null ? "" : ps.optString("status");
                 if (!"OK".equals(status)) {
-                    log.line("YouTube (" + client + "): " + status + " "
-                            + (ps == null ? "" : ps.optString("reason")));
+                    String reason = ps == null ? "" : ps.optString("reason");
+                    if ("LOGIN_REQUIRED".equals(status) && reason.contains("not a bot")) {
+                        botCheck = true;
+                    }
+                    log.line("YouTube (" + client + "): " + status + " " + reason);
                     continue;
                 }
                 JSONObject sd = j.optJSONObject("streamingData");
                 if (sd == null) {
                     continue;
                 }
-                if ("visionos".equals(client)) {
+                if (hlsClient) {
                     String hlsUrl = sd.optString("hlsManifestUrl");
                     if (hlsUrl != null && !hlsUrl.isEmpty()) {
-                        hls.add(new Candidate(hlsUrl, VISIONOS_UA, "hls [visionos]", 0, true));
-                        log.line("stream: hls [visionos]");
+                        String hlsUa = "visionos".equals(client) ? VISIONOS_UA : PRODUCER_UA;
+                        hls.add(new Candidate(hlsUrl, hlsUa, "hls [" + client + "]", 0, true,
+                                durationSec));
+                        log.line("stream: hls [" + client + "]");
                     }
                     continue;
                 }
@@ -159,7 +182,12 @@ public final class VideoResolver {
         out.addAll(adaptive);
         out.addAll(hls);
         if (out.isEmpty()) {
-            log.line("YouTube: no mp4 stream found");
+            if (botCheck) {
+                log.line("YouTube: this network is flagged by YouTube (bot check); "
+                        + "switch network (mobile data / VPN) or try again later");
+            } else {
+                log.line("YouTube: no mp4 stream found");
+            }
         }
         return out;
     }
@@ -210,7 +238,7 @@ public final class VideoResolver {
             long clen = f.optLong("contentLength", 0);
             String label = kind + " [" + client + "] itag=" + f.optInt("itag")
                     + " " + f.optString("qualityLabel", "?");
-            out.add(new Candidate(url, ua, label, clen, false));
+            out.add(new Candidate(url, ua, label, clen, false, 0));
             log.line("stream: " + label);
         }
     }
@@ -292,12 +320,16 @@ public final class VideoResolver {
                                          Log log) {
         boolean ios = "ios".equals(client);
         boolean visionos = "visionos".equals(client);
-        String ver = visionos ? VISIONOS_VER : (ios ? IOS_VER : ANDROID_VER);
-        String ua = visionos ? VISIONOS_UA : (ios ? IOS_UA : ANDROID_UA);
+        boolean producer = "ios_producer".equals(client);
+        String ver = visionos ? VISIONOS_VER
+                : (producer ? PRODUCER_VER : (ios ? IOS_VER : ANDROID_VER));
+        String ua = visionos ? VISIONOS_UA
+                : (producer ? PRODUCER_UA : (ios ? IOS_UA : ANDROID_UA));
         HttpURLConnection c = null;
         try {
             JSONObject ctx = new JSONObject()
-                    .put("clientName", visionos ? "VISIONOS" : (ios ? "IOS" : "ANDROID"))
+                    .put("clientName", visionos ? "VISIONOS"
+                            : (producer ? "IOS_PRODUCER" : (ios ? "IOS" : "ANDROID")))
                     .put("clientVersion", ver)
                     .put("hl", "en")
                     .put("gl", "US")
@@ -308,7 +340,7 @@ public final class VideoResolver {
             if (visionos) {
                 ctx.put("deviceMake", "Apple").put("deviceModel", "RealityDevice17,1")
                         .put("osName", "visionOS").put("osVersion", "26.5.23O471");
-            } else if (ios) {
+            } else if (ios || producer) {
                 ctx.put("deviceMake", "Apple").put("deviceModel", "iPhone16,2")
                         .put("osName", "iPhone").put("osVersion", "18.3.2.22D82");
             } else {
@@ -332,6 +364,9 @@ public final class VideoResolver {
             if (visionos) {
                 c.setRequestProperty("X-YouTube-Client-Name", "101");
                 c.setRequestProperty("X-YouTube-Client-Version", VISIONOS_VER);
+            } else if (producer) {
+                c.setRequestProperty("X-YouTube-Client-Name", "92");
+                c.setRequestProperty("X-YouTube-Client-Version", PRODUCER_VER);
             } else if (!ios) {
                 c.setRequestProperty("X-Goog-Api-Format-Version", "1");
                 c.setRequestProperty("X-YouTube-Client-Name", "3");
@@ -654,7 +689,11 @@ public final class VideoResolver {
             return -1;
         }
         String bestUrl = null;
-        int bestScore = -1;
+        int bestHeight = -1;
+        long bestBandwidth = -1;
+        long bestEst = Long.MAX_VALUE;
+        boolean haveEligible = false;
+        boolean bestIsAvc = false;
         String[] lines = master.split("\n");
         for (int i = 0; i < lines.length; i++) {
             String line = lines[i].trim();
@@ -683,11 +722,45 @@ public final class VideoResolver {
                 } catch (Exception ignored) {
                 }
             }
+            long bw = 0;
+            Matcher bm = Pattern.compile("BANDWIDTH=(\\d+)").matcher(line);
+            if (bm.find()) {
+                try {
+                    bw = Long.parseLong(bm.group(1));
+                } catch (Exception ignored) {
+                }
+            }
             boolean avc = line.contains("avc1");
-            int score = (avc ? 100000 : 0) + h;
-            if (score > bestScore) {
-                bestScore = score;
+            // Estimated size from the playlist bandwidth and video duration.
+            long est = (cand.durationSec > 0 && bw > 0)
+                    ? bw * cand.durationSec / 8 : -1;
+            boolean fits;
+            if (est >= 0) {
+                fits = est <= maxBytes * 95 / 100;
+            } else {
+                // Unknown duration: prefer moderate bitrate variants.
+                fits = bw > 0 && bw <= 1500000;
+            }
+            boolean eligible = avc && fits;
+            boolean better;
+            if (eligible != haveEligible) {
+                better = eligible;
+            } else if (eligible) {
+                better = h > bestHeight || (h == bestHeight && bw > bestBandwidth);
+            } else {
+                // No eligible variant yet: keep the smallest avc1 one.
+                long myEst = est >= 0 ? est : bw;
+                better = bestUrl == null
+                        || (avc && !bestIsAvc)
+                        || (avc && bestIsAvc && myEst < bestEst);
+            }
+            if (better) {
+                haveEligible = eligible;
                 bestUrl = resolveUrl(cand.url, url);
+                bestHeight = h;
+                bestBandwidth = bw;
+                bestEst = est >= 0 ? est : bw;
+                bestIsAvc = avc;
             }
         }
         String media;
@@ -696,6 +769,8 @@ public final class VideoResolver {
             bestUrl = cand.url;
             media = master;
         } else {
+            log.line("hls: variant " + bestHeight + "p"
+                    + (bestEst > 0 ? " ~" + (bestEst / 1048576) + " MB" : ""));
             media = fetchText(bestUrl, cand.userAgent, log);
             if (media == null) {
                 return -1;
