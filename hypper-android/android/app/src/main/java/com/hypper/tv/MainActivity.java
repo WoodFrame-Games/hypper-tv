@@ -473,6 +473,14 @@ public class MainActivity extends Activity {
                 int http = VideoResolver.lastHttpCode;
                 if (http == 400 || http == 403 || http == 404 || http == 410) {
                     // URL rejected by the CDN: streaming the same URL will fail too.
+                    if (!c.hls) {
+                        // DASH URLs of one video share the same restriction (e.g.
+                        // googlevideo serves only a partial byte range): don't
+                        // waste time on the remaining resolutions/clients.
+                        log.line("DASH URLs rejected (HTTP " + http
+                                + "), switching to own parser");
+                        return false;
+                    }
                     log.line("download rejected (HTTP " + http + "), next candidate");
                     continue;
                 }
