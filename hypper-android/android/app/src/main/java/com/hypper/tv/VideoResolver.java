@@ -16,11 +16,11 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Превращает ссылку (YouTube / прямой mp4) в ссылку на реальный видеопоток
- * и умеет скачать его в кэш, чтобы кадры читались с диска.
+ * Turns a link (YouTube / direct mp4) into a real video stream URL and can
+ * download it into the app cache so frames are read from disk.
  *
- * YouTube: android-клиент youtubei/v1/player отдаёт обычный mp4 (itag 18)
- * без подписи и без «торможения» первых мегабайт.
+ * YouTube: the android/ios youtubei/v1/player clients return plain mp4
+ * (muxed itag 18 when available, otherwise adaptive video-only mp4).
  */
 public final class VideoResolver {
 
@@ -40,11 +40,14 @@ public final class VideoResolver {
         }
     }
 
-    /** Клиент YouTube, который отдаёт mp4 без ограничения по байтам. */
+    /** HTTP status of the last failed download attempt (0 = none / not HTTP). */
+    public static volatile int lastHttpCode = 0;
+
+    /** YouTube client that returns mp4 without byte limits. */
     private static final String ANDROID_VER = "20.10.38";
     private static final String ANDROID_UA =
             "com.google.android.youtube/" + ANDROID_VER + " (Linux; U; Android 11) gzip";
-    /** Запасной клиент (mp4-DASH, читается только с начала). */
+    /** Fallback client (mp4-DASH, readable only from the start). */
     private static final String IOS_VER = "20.10.4";
     private static final String IOS_UA =
             "com.google.ios.youtube/" + IOS_VER + " (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
@@ -63,7 +66,7 @@ public final class VideoResolver {
     private VideoResolver() {
     }
 
-    /** Возвращает список кандидатов в порядке предпочтения (первый — лучший). */
+    /** Returns candidates in preference order (first = best). */
     public static List<Candidate> resolve(String input, Log log) {
         List<Candidate> out = new ArrayList<>();
         String s = input == null ? "" : input.trim();
@@ -71,16 +74,20 @@ public final class VideoResolver {
         String videoId = youTubeId(s);
         if (videoId == null) {
             if (looksYouTube) {
-                // Ссылка на YouTube без ID ролика (плейлист/канал/страница):
-                // качать её как «прямой mp4» бессмысленно — придёт HTML.
-                log.line("YouTube: не удалось извлечь ID ролика из ссылки");
+                // YouTube link without a video ID (playlist/channel/page):
+                // downloading it as a "direct mp4" would just fetch HTML.
+                log.line("YouTube: could not extract video ID from link");
                 return out;
             }
-            log.line("ссылка прямая, качаю как есть");
-            out.add(new Candidate(input, "Mozilla/5.0", "прямая ссылка"));
+            log.line("direct link, downloading as is");
+            out.add(new Candidate(input, "Mozilla/5.0", "direct link"));
             return out;
         }
-        log.line("YouTube id: " + videoId + " — получаю прямой поток");
+        log.line("YouTube id: " + videoId + " - resolving direct stream");
+        // Collect from both clients: if one client's URLs are rejected (403),
+        // the other client's URLs are still tried. Muxed formats go first.
+        List<Candidate> muxed = new ArrayList<>();
+        List<Candidate> adaptive = new ArrayList<>();
         for (String client : new String[]{"android", "ios"}) {
             try {
                 String body = playerResponse(videoId, client, log);
@@ -100,18 +107,17 @@ public final class VideoResolver {
                     continue;
                 }
                 String ua = "android".equals(client) ? ANDROID_UA : IOS_UA;
-                addAll(out, collect(sd.optJSONArray("formats")), ua, "mp4", log);
-                addAll(out, mp4Only(collect(sd.optJSONArray("adaptiveFormats"))),
-                        ua, "mp4 (видео)", log);
-                if (!out.isEmpty()) {
-                    break;
-                }
+                addAll(muxed, collect(sd.optJSONArray("formats")), ua, "mp4", client, log);
+                addAll(adaptive, mp4Only(collect(sd.optJSONArray("adaptiveFormats"))),
+                        ua, "mp4 (video)", client, log);
             } catch (Throwable e) {
-                log.line("YouTube (" + client + "): ошибка разбора " + e);
+                log.line("YouTube (" + client + "): parse error " + e);
             }
         }
+        out.addAll(muxed);
+        out.addAll(adaptive);
         if (out.isEmpty()) {
-            log.line("YouTube: не нашёл mp4-поток");
+            log.line("YouTube: no mp4 stream found");
         }
         return out;
     }
@@ -141,7 +147,7 @@ public final class VideoResolver {
     }
 
     private static void addAll(List<Candidate> out, List<JSONObject> list, String ua, String kind,
-                               Log log) {
+                               String client, Log log) {
         List<JSONObject> sorted = new ArrayList<>(list);
         sorted.sort((a, b) -> score(b) - score(a));
         for (JSONObject f : sorted) {
@@ -159,10 +165,10 @@ public final class VideoResolver {
             if (dup) {
                 continue;
             }
-            String label = kind + " itag=" + f.optInt("itag")
+            String label = kind + " [" + client + "] itag=" + f.optInt("itag")
                     + " " + f.optString("qualityLabel", "?");
             out.add(new Candidate(url, ua, label));
-            log.line("поток: " + label);
+            log.line("stream: " + label);
         }
     }
 
@@ -175,7 +181,7 @@ public final class VideoResolver {
             } catch (Exception ignored) {
             }
         }
-        // muxed mp4 (обычный, без отдельного звука) — в приоритете
+        // muxed mp4 (regular, with audio) goes first
         if (f.optString("mimeType").contains("mp4a")) {
             return 200 + (h == 360 ? 10 : 0);
         }
@@ -265,10 +271,10 @@ public final class VideoResolver {
                 sb.append(new String(buf, 0, n, "UTF-8"));
             }
             in.close();
-            log.line("YouTube (" + client + "): ответ " + code + " (" + sb.length() + " симв.)");
+            log.line("YouTube (" + client + "): response " + code + " (" + sb.length() + " chars)");
             return sb.toString();
         } catch (Throwable e) {
-            log.line("YouTube (" + client + "): сеть недоступна (" + e + ")");
+            log.line("YouTube (" + client + "): network unavailable (" + e + ")");
             return null;
         } finally {
             if (c != null) {
@@ -294,22 +300,24 @@ public final class VideoResolver {
             }
             String saved = total <= 0 ? "" : new String(bytes, 0, total, "UTF-8");
             if (saved.equals(source.trim())) {
-                log.line("видео: использую кэш (" + (dst.length() / 1048576) + " МБ)");
+                log.line("video: using cache (" + (dst.length() / 1048576) + " MB)");
                 return dst;
             }
         } catch (Throwable e) {
-            log.line("видео: не удалось проверить кэш: " + e);
+            log.line("video: cache check failed: " + e);
         }
         return null;
     }
 
     /**
-     * Скачивает поток в файл в кэше, читая блоками с явными диапазонами:
-     * без Range сервер отвечает 403.
-     * Возвращает null, если файл слишком большой или скачался не полностью.
+     * Downloads the stream into the cache.
+     * Phase 1: one plain GET without Range (some googlevideo edges reject Range
+     * requests with 403). Phase 2: if that failed or was cut short, resume with
+     * explicit Range chunks. Returns null if the file is too big or incomplete.
      */
     public static File download(Candidate cand, File dir, long maxBytes, String source, Log log,
                                 int gen) {
+        lastHttpCode = 0;
         File tmp = new File(dir, "stream.mp4.part");
         File dst = new File(dir, "stream.mp4");
         final long chunk = 2L * 1024 * 1024;
@@ -324,9 +332,69 @@ public final class VideoResolver {
             try (OutputStream os = new FileOutputStream(tmp)) {
                 boolean complete = false;
                 boolean fullBodyRead = false;
-                while (true) {
+
+                // ---- Phase 1: single GET, no Range ----
+                HttpURLConnection c0 = null;
+                try {
+                    c0 = openFollowing(cand.url, cand.userAgent, null);
+                    int code = c0.getResponseCode();
+                    if (code == 200) {
+                        total = c0.getContentLengthLong();
+                        if (total > maxBytes) {
+                            log.line("download: file " + (total / 1048576)
+                                    + " MB exceeds limit, streaming instead");
+                            return null;
+                        }
+                        if (total > 0) {
+                            log.line("download: total " + (total / 1048576) + " MB");
+                        }
+                        InputStream in = c0.getInputStream();
+                        try {
+                            int n;
+                            while ((n = in.read(buf)) > 0) {
+                                os.write(buf, 0, n);
+                                pos += n;
+                                if (pos > maxBytes) {
+                                    log.line("download: size limit exceeded");
+                                    return null;
+                                }
+                                if (pos >= nextLog) {
+                                    log.line("download: " + (pos / 1048576) + " MB"
+                                            + (total > 0 ? " of " + (total / 1048576) : ""));
+                                    nextLog += 8L * 1024 * 1024;
+                                }
+                                if (!MainActivity.isPumping(gen) || !MainActivity.isWorkerRunning()) {
+                                    log.line("download: cancelled (session ended)");
+                                    return null;
+                                }
+                            }
+                        } finally {
+                            in.close();
+                        }
+                        if (total > 0) {
+                            complete = pos >= total;
+                        } else {
+                            complete = pos > 0; // unknown length, read to EOF
+                        }
+                    } else {
+                        lastHttpCode = code;
+                        String body = readErrorSnippet(c0);
+                        log.line("download: single GET HTTP " + code
+                                + (body.isEmpty() ? "" : " (" + body + ")")
+                                + ", trying Range chunks");
+                    }
+                } catch (Throwable e) {
+                    log.line("download: single GET error " + e + ", trying Range chunks");
+                } finally {
+                    if (c0 != null) {
+                        c0.disconnect();
+                    }
+                }
+
+                // ---- Phase 2: Range chunks from current pos ----
+                while (!complete) {
                     if (!MainActivity.isPumping(gen) || !MainActivity.isWorkerRunning()) {
-                        log.line("загрузка: отменено (поток комнаты завершён)");
+                        log.line("download: cancelled (session ended)");
                         return null;
                     }
                     HttpURLConnection c = null;
@@ -335,18 +403,22 @@ public final class VideoResolver {
                                 "bytes=" + pos + "-" + (pos + chunk - 1));
                         int code = c.getResponseCode();
                         if (code == 200 && pos > 0) {
-                            // Сервер игнорирует Range и отдал файл целиком с начала.
-                            // Это безопасно только если первая порция уже была
-                            // полным телом (200 с байта 0), иначе файл обрезан.
+                            // Server ignores Range and sends the file from byte 0.
+                            // Safe only if the first response was already the full
+                            // body (200 from byte 0); otherwise the file is cut.
                             if (fullBodyRead) {
                                 complete = true;
                                 break;
                             }
-                            log.line("загрузка: сервер не поддерживает Range, файл неполный");
+                            lastHttpCode = code;
+                            log.line("download: server ignores Range, file incomplete");
                             return null;
                         }
                         if (code != 200 && code != 206) {
-                            log.line("загрузка: HTTP " + code + " на байте " + pos);
+                            lastHttpCode = code;
+                            String body = readErrorSnippet(c);
+                            log.line("download: HTTP " + code + " at byte " + pos
+                                    + (body.isEmpty() ? "" : " (" + body + ")"));
                             return null;
                         }
                         if (code == 200 && pos == 0) {
@@ -356,12 +428,12 @@ public final class VideoResolver {
                             total = parseTotal(c.getHeaderField("Content-Range"),
                                     c.getContentLengthLong());
                             if (total > maxBytes) {
-                                log.line("загрузка: файл " + (total / 1048576)
-                                        + " МБ — больше лимита, играю потоком");
+                                log.line("download: file " + (total / 1048576)
+                                        + " MB exceeds limit, streaming instead");
                                 return null;
                             }
                             if (total > 0) {
-                                log.line("загрузка: всего " + (total / 1048576) + " МБ");
+                                log.line("download: total " + (total / 1048576) + " MB");
                             }
                         }
                         InputStream in = c.getInputStream();
@@ -373,16 +445,16 @@ public final class VideoResolver {
                                 pos += n;
                                 got += n;
                                 if (pos > maxBytes) {
-                                    log.line("загрузка: превышен лимит");
+                                    log.line("download: size limit exceeded");
                                     return null;
                                 }
                                 if (pos >= nextLog) {
-                                    log.line("загрузка: " + (pos / 1048576) + " МБ"
-                                            + (total > 0 ? " из " + (total / 1048576) : ""));
+                                    log.line("download: " + (pos / 1048576) + " MB"
+                                            + (total > 0 ? " of " + (total / 1048576) : ""));
                                     nextLog += 8L * 1024 * 1024;
                                 }
                                 if (!MainActivity.isPumping(gen) || !MainActivity.isWorkerRunning()) {
-                                    log.line("загрузка: отменено (поток комнаты завершён)");
+                                    log.line("download: cancelled (session ended)");
                                     return null;
                                 }
                             }
@@ -390,7 +462,7 @@ public final class VideoResolver {
                             in.close();
                         }
                         if (got == 0) {
-                            // Соединение закрылось без новых байтов.
+                            // Connection closed without new bytes.
                             break;
                         }
                     } finally {
@@ -404,23 +476,23 @@ public final class VideoResolver {
                     }
                 }
                 if (total > 0 && pos < total) {
-                    log.line("загрузка: оборвалась на " + pos + " из " + total
-                            + " байт — файл неполный");
+                    log.line("download: truncated at " + pos + " of " + total
+                            + " bytes - file incomplete");
                     return null;
                 }
                 if (!complete && total <= 0 && pos <= 0) {
                     return null;
                 }
-                log.line("загрузка: готово " + (pos / 1024) + " КБ");
+                log.line("download: done " + (pos / 1024) + " KB");
                 if (pos < 65536) {
                     return null;
                 }
             }
             if (dst.exists() && !dst.delete()) {
-                log.line("загрузка: не смог переписать кэш");
+                log.line("download: could not replace cache file");
             }
             if (!tmp.renameTo(dst)) {
-                log.line("загрузка: не смог переименовать файл");
+                log.line("download: rename failed");
                 return null;
             }
             File markerTmp = new File(dir, "stream.source.part");
@@ -428,26 +500,59 @@ public final class VideoResolver {
             try (OutputStream out = new FileOutputStream(markerTmp)) {
                 out.write(source.trim().getBytes("UTF-8"));
             } catch (Throwable e) {
-                log.line("кэш: не удалось сохранить источник: " + e);
+                log.line("cache: failed to save source marker: " + e);
                 return dst;
             }
             if (marker.exists()) {
                 marker.delete();
             }
             if (!markerTmp.renameTo(marker)) {
-                log.line("кэш: не удалось сохранить метку источника");
+                log.line("cache: failed to save source marker");
             }
             return dst;
         } catch (Throwable e) {
-            log.line("загрузка: ошибка " + e);
+            log.line("download: error " + e);
             tmp.delete();
             return null;
         }
     }
 
+    private static String readErrorSnippet(HttpURLConnection c) {
+        try {
+            InputStream es = c.getErrorStream();
+            if (es == null) {
+                return "";
+            }
+            return readSnippet(es, 300);
+        } catch (Throwable e) {
+            return "";
+        }
+    }
+
+    private static String readSnippet(InputStream in, int max) {
+        try {
+            java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+            byte[] b = new byte[512];
+            int n;
+            while (bo.size() < max && (n = in.read(b)) > 0) {
+                bo.write(b, 0, Math.min(n, max - bo.size()));
+            }
+            String s = bo.toString("UTF-8").replace('\n', ' ').replace('\r', ' ').trim();
+            return s.length() > max ? s.substring(0, max) : s;
+        } catch (Throwable e) {
+            return "";
+        } finally {
+            try {
+                in.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /**
-     * HttpURLConnection не следует редиректам между http и https, поэтому
-     * 301/302/303/307/308 обрабатываем вручную (до 5 переходов).
+     * HttpURLConnection does not follow redirects between http and https, so
+     * 301/302/303/307/308 are handled manually (up to 5 hops).
+     * range == null means no Range header.
      */
     private static HttpURLConnection openFollowing(String url, String userAgent, String range)
             throws Exception {
@@ -459,7 +564,9 @@ public final class VideoResolver {
             c.setReadTimeout(30000);
             c.setRequestProperty("User-Agent", userAgent);
             c.setRequestProperty("Referer", "https://www.youtube.com/");
-            c.setRequestProperty("Range", range);
+            if (range != null) {
+                c.setRequestProperty("Range", range);
+            }
             int code = c.getResponseCode();
             if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                 String loc = c.getHeaderField("Location");

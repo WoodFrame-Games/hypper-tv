@@ -40,7 +40,7 @@ public final class PumpService extends Service {
             b = new Notification.Builder(this);
         }
         b.setContentTitle("Hypper TV")
-                .setContentText("Комната создана, стена работает")
+                .setContentText("Room created, wall is running")
                 .setSmallIcon(android.R.drawable.ic_menu_slideshow)
                 .setOngoing(true);
         startForeground(NOTIFY_ID, b.build());

@@ -146,7 +146,7 @@ fn parse_cfg(raw: &str) -> Cfg {
 /// and emitted its own Instantiate (event 202), or the user-configured timeout.
 fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32, sid: u64) -> bool {
     if timeout_secs == 0 {
-        log(vm, "ожидание игрока отключено; строю стену сразу");
+        log(vm, "player wait disabled; building wall immediately");
         return false;
     }
     let owner = g.actor.unwrap_or(1);
@@ -155,7 +155,7 @@ fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32, sid: u64
     log(
         vm,
         &format!(
-            "комната открыта; жду входа игрока и окончания загрузки (до {} с)",
+            "room is open; waiting for player join and load (up to {} s)",
             timeout_secs.min(300)
         ),
     );
@@ -170,7 +170,7 @@ fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32, sid: u64
                     if let Some(actor) = hypper_rust::client::event_actor(&data) {
                         if actor != owner {
                             joining_actor = Some(actor);
-                            log(vm, &format!("игрок {actor} вошёл; жду завершения загрузки"));
+                            log(vm, &format!("player {actor} joined; waiting for load to finish"));
                         }
                     }
                 }
@@ -180,7 +180,7 @@ fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32, sid: u64
                         hypper_rust::client::event_int(&data, 7),
                     ) {
                         if view / 1000 == actor {
-                            log(vm, &format!("игрок {actor} загрузил мир; строю стену"));
+                            log(vm, &format!("player {actor} finished loading; building wall"));
                             return true;
                         }
                     }
@@ -190,7 +190,7 @@ fn wait_for_game_client(g: &mut Photon, vm: &JavaVM, timeout_secs: u32, sid: u64
         }
     }
     if session_alive(sid) {
-        log(vm, "игрок не дождался; строю стену сейчас (поздние клиенты получат resync)");
+        log(vm, "player wait timed out; building wall now (late clients get a resync)");
     }
     false
 }
@@ -206,7 +206,7 @@ fn log_room_events(g: &mut Photon, vm: &JavaVM, owner: u32) -> bool {
         if data[0] == 255 {
             if let Some(actor) = hypper_rust::client::event_actor(&data) {
                 if actor != owner {
-                    log(vm, &format!("игрок {actor} подключился; состояние мониторов обновляется"));
+                    log(vm, &format!("player {actor} connected; monitor state will be refreshed"));
                     joined = true;
                 }
             }
@@ -214,7 +214,7 @@ fn log_room_events(g: &mut Photon, vm: &JavaVM, owner: u32) -> bool {
             if let Some(view) = hypper_rust::client::event_int(&data, 7) {
                 let actor = view / 1000;
                 if actor != owner {
-                    log(vm, &format!("игрок {actor} закончил загрузку"));
+                    log(vm, &format!("player {actor} finished loading"));
                 }
             }
         }
@@ -377,12 +377,12 @@ fn pattern_text(idx: u32, cols: u32, w: u32, h: u32, size: u32) -> String {
 }
 
 fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
-    log(&vm, &format!("комната: {} ({}x{})", cfg.room, cfg.cols, cfg.rows));
+    log(&vm, &format!("room: {} ({}x{})", cfg.room, cfg.cols, cfg.rows));
 
     let mut m = match Photon::handshake(HOST, PORT) {
         Ok(p) => p,
         Err(e) => {
-            log(&vm, &format!("нет связи с Photon: {e}"));
+            log(&vm, &format!("Photon connection failed: {e}"));
             return;
         }
     };
@@ -413,7 +413,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
     log(&vm, &format!("create rc={rc} gs={gs}"));
     if rc != 0 || gs.is_empty() {
         if rc == 0 {
-            log(&vm, "мастер не вернул адрес игрового сервера");
+            log(&vm, "master did not return a game server address");
         }
         return;
     }
@@ -430,7 +430,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
     let mut g = match Photon::handshake(&host, port) {
         Ok(p) => p,
         Err(e) => {
-            log(&vm, &format!("нет связи с GS: {e}"));
+            log(&vm, &format!("GameServer connection failed: {e}"));
             return;
         }
     };
@@ -457,19 +457,19 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
             log(
                 &vm,
                 &format!(
-                    "комната «{}» уже существует (GameIdAlreadyExists); выберите другое имя",
+                    "room \"{}\" already exists (GameIdAlreadyExists); pick another name",
                     cfg.room
                 ),
             );
         } else {
             log(
                 &vm,
-                &format!("GameServer не создал/не открыл комнату: rc={rc}"),
+                &format!("GameServer did not create/open the room: rc={rc}"),
             );
         }
         return;
     }
-    log(&vm, &format!("в комнате, rc={rc} actor={:?}", g.actor));
+    log(&vm, &format!("in room, rc={rc} actor={:?}", g.actor));
     if !session_alive(sid) {
         return;
     }
@@ -487,20 +487,20 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
         loop {
             let ready = FRAME.lock().map(|f| f.is_some()).unwrap_or(false);
             if ready {
-                log(&vm, &format!("видео готово ({} с), строю стену", t0.elapsed().as_secs()));
+                log(&vm, &format!("video ready ({} s), building wall", t0.elapsed().as_secs()));
                 break;
             }
             if !session_alive(sid) {
                 return;
             }
             if t0.elapsed() > Duration::from_secs(180) {
-                log(&vm, "видео не появилось за 180 с; строю стену с градиентом");
+                log(&vm, "no video after 180 s; building wall with gradient");
                 break;
             }
             let s = t0.elapsed().as_secs();
             if s >= logged + 10 {
                 logged = s;
-                log(&vm, &format!("видео загружается/декодируется… {s} с"));
+                log(&vm, &format!("video loading/decoding... {s} s"));
             }
             g.keepalive(250);
         }
@@ -513,7 +513,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
     log(
         &vm,
         &format!(
-            "кадр ожидаю {}x{} ({}x{} панелей по {}x{})",
+            "expecting frame {}x{} ({}x{} panels of {}x{})",
             cfg.cols * src_w,
             cfg.rows * src_h,
             cfg.cols,
@@ -531,7 +531,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
         log(
             &vm,
             &format!(
-                "стена ограничена лимитом: {total}/{requested} панелей (view id: 801..999)"
+                "wall capped: {total}/{requested} panels (view id: 801..999)"
             ),
         );
     }
@@ -557,7 +557,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
         let vid = g.spawn_prop("Monitor", x, y, 15.0, sub_base + i + 1);
         vids.push(vid);
         if i % 10 == 0 || i + 1 == total {
-            log(&vm, &format!("панель {}/{} view={vid}", i + 1, total));
+            log(&vm, &format!("panel {}/{} view={vid}", i + 1, total));
         }
         // Python uses a 250 ms gap: a denser burst makes the client drop the
         // tail of the Instantiate stream (last wall row never appeared).
@@ -566,7 +566,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
             return;
         }
     }
-    log(&vm, "стена построена, гоняю кадры");
+    log(&vm, "wall built, streaming frames");
     let owner = g.actor.unwrap_or(1);
     let mut full_resync = log_room_events(&mut g, &vm, owner);
 
@@ -576,14 +576,14 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
     let mut last_refresh = Instant::now();
     while session_alive(sid) {
         if let Some(reason) = g.disconnect_reason() {
-            let msg = format!("соединение потеряно: {reason}; останавливаю стену");
+            let msg = format!("connection lost: {reason}; stopping wall");
             log(&vm, &msg);
             return;
         }
         if last_refresh.elapsed() >= Duration::from_secs(10) {
             full_resync = true;
             last_refresh = Instant::now();
-            log(&vm, "периодический resync стены");
+            log(&vm, "periodic wall resync");
         }
         let sync_all = full_resync;
         full_resync = false;
@@ -597,8 +597,8 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
         });
         if frame == 0 {
             match frame_snapshot.as_ref() {
-                Some((fw, fh, _)) => log(&vm, &format!("кадр в ядре: {fw}x{fh}")),
-                None => log(&vm, "кадра в ядре нет — рисую градиент"),
+                Some((fw, fh, _)) => log(&vm, &format!("frame in core: {fw}x{fh}")),
+                None => log(&vm, "no frame in core - drawing gradient"),
             }
         }
         let t0 = Instant::now();
@@ -672,14 +672,14 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
         g.keepalive(20);
         full_resync |= log_room_events(&mut g, &vm, owner);
         if frame % 5 == 0 {
-            log(&vm, &format!("кадр {frame}"));
+            log(&vm, &format!("frame {frame}"));
         }
         let spent = t0.elapsed();
         if spent < period {
             g.keepalive((period - spent).as_millis() as u64);
         }
     }
-    log(&vm, "остановлено");
+    log(&vm, "stopped");
 }
 
 struct SessionGuard(u64);
@@ -734,7 +734,7 @@ pub extern "system" fn Java_com_hypper_tv_MainActivity_nativeStart(
     PANIC_HOOK.call_once(|| {
         std::panic::set_hook(Box::new(|info| {
             if let Ok(mut v) = LOGS.lock() {
-                v.push(format!("ПАНИКА: {info}"));
+                v.push(format!("PANIC: {info}"));
             }
         }));
     });
@@ -747,7 +747,7 @@ pub extern "system" fn Java_com_hypper_tv_MainActivity_nativeStart(
                 worker(vm2, cfg, sid)
             }));
             if res.is_err() {
-                log(&vm, "поток остановлен из-за паники");
+                log(&vm, "worker stopped due to panic");
             }
         });
     if spawned.is_err() {

@@ -106,25 +106,25 @@ public class MainActivity extends Activity {
         root.setPadding(24, 24, 24, 24);
         scroll.addView(root);
 
-        room = field(root, "Комната (можно теги: <color=green>HypperTV</color>)", "HypperTV");
-        cols = field(root, "Колонки", "7");
-        rows = field(root, "Ряды", "5");
+        room = field(root, "Room (tags allowed: <color=green>HypperTV</color>)", "HypperTV");
+        cols = field(root, "Columns", "7");
+        rows = field(root, "Rows", "5");
         // Resolution inside a monitor is fixed (18x10 at 50%); the knobs are
         // hidden on purpose - they only make the picture worse.
         cellW = hiddenField("22");
         cellH = hiddenField("12");
         textSize = hiddenField("42");
-        fps = field(root, "Кадров/с", "2");
-        maxPlayers = field(root, "Игроков (max)", "10");
-        password = field(root, "Пароль", "");
-        mode = field(root, "Режим (0 Free / 1 Private / 2 Adventure)", "0");
-        url = field(root, "Ссылка на видео (YouTube или mp4)", "");
-        startSec = field(root, "Старт с секунды", "0");
-        waitSec = field(root, "Ждать игрока/загрузку (сек, 0 = сразу)", "20");
-        cyField = field(root, "Центр стены по Y (0 = авто)", "0");
+        fps = field(root, "Frames/s", "2");
+        maxPlayers = field(root, "Max players", "10");
+        password = field(root, "Password", "");
+        mode = field(root, "Mode (0 Free / 1 Private / 2 Adventure)", "0");
+        url = field(root, "Video URL (YouTube or mp4)", "");
+        startSec = field(root, "Start at second", "0");
+        waitSec = field(root, "Wait for player/load (sec, 0 = off)", "20");
+        cyField = field(root, "Wall center Y (0 = auto)", "0");
 
         patternBox = new CheckBox(this);
-        patternBox.setText("Калибровка: цвет по колонке, яркость по ряду, белый угол слева-сверху");
+        patternBox.setText("Calibration: hue per column, brightness per row, white marker top-left");
         patternBox.setTextSize(12f);
         root.addView(patternBox);
 
@@ -157,17 +157,17 @@ public class MainActivity extends Activity {
 
         LinearLayout buttons = new LinearLayout(this);
         startButton = new Button(this);
-        startButton.setText("Старт");
+        startButton.setText("Start");
         Button stop = new Button(this);
-        stop.setText("Стоп");
+        stop.setText("Stop");
         buttons.addView(startButton);
         buttons.addView(stop);
         root.addView(buttons);
 
         TextView hint = new TextView(this);
-        hint.setText("Старт создаёт комнату, ждёт входа игрока и завершения загрузки, "
-                + "затем строит стену и отправляет кадры. Для проверки зайдите в эту "
-                + "комнату из игры на другом устройстве. 0 секунд — без ожидания.");
+        hint.setText("Start creates a room, waits for a game client to join and finish loading, "
+                + "then builds the wall and streams frames. Join the room from the game on "
+                + "another device. 0 seconds = no waiting.");
         hint.setTextSize(12f);
         root.addView(hint);
 
@@ -193,7 +193,7 @@ public class MainActivity extends Activity {
 
         startButton.setOnClickListener(v -> {
             if (sessionActive || nativeIsRunning()) {
-                log("сессия уже запущена или предыдущая ещё останавливается; нажмите «Стоп» и подождите");
+                log("session already running or still stopping; press Stop and wait");
                 return;
             }
             String video = text(url);
@@ -212,14 +212,14 @@ public class MainActivity extends Activity {
                     + ";video=" + ((!text(url).isEmpty() && !patternBox.isChecked()) ? "1" : "0")
                     + ";cy=" + text(cyField)
                     + ";props=1000;vehicles=40";
-            log("запуск: " + cfg);
+            log("start: " + cfg);
             savePrefs();
             sessionActive = true;
             startButton.setEnabled(false);
             if (!nativeStart(cfg)) {
                 sessionActive = false;
                 startButton.setEnabled(true);
-                log("не удалось запустить поток");
+                log("failed to start worker thread");
                 return;
             }
             try {
@@ -230,7 +230,7 @@ public class MainActivity extends Activity {
                     startService(svc);
                 }
             } catch (Throwable e) {
-                log("сервис не запустился: " + e);
+                log("service failed to start: " + e);
             }
             if (!video.isEmpty() && !patternBox.isChecked()) {
                 startFramePump(video, text(startSec));
@@ -246,7 +246,7 @@ public class MainActivity extends Activity {
             // nativeIsRunning() остаётся true, пока поток жив.
             startButton.setEnabled(false);
             stopService(new android.content.Intent(this, PumpService.class));
-            log("стоп");
+            log("stop");
         });
 
         setContentView(scroll);
@@ -273,7 +273,7 @@ public class MainActivity extends Activity {
                     pumping = false;
                     pumpGen++;
                     stopService(new android.content.Intent(MainActivity.this, PumpService.class));
-                    log("сессия завершилась; можно запустить заново");
+                    log("session ended; ready to start again");
                     if (startButton != null) {
                         startButton.setEnabled(true);
                     }
@@ -398,13 +398,13 @@ public class MainActivity extends Activity {
         final long startMs = sm;
         final int gen = ++pumpGen;
         pumping = true;
-        log("видео: кадр " + wallW + "x" + wallH + " (" + tileW + "x" + tileH
-                + " на панель, " + wallW / Math.max(1, tileW) + "x"
-                + wallH / Math.max(1, tileH) + " панелей)");
+        log("video: frame " + wallW + "x" + wallH + " (" + tileW + "x" + tileH
+                + " per panel, " + wallW / Math.max(1, tileW) + "x"
+                + wallH / Math.max(1, tileH) + " panels)");
         final File dir = getCacheDir();
         new Thread(() -> {
             VideoResolver.Log log = MainActivity::log;
-            log.line("видео: " + input);
+            log.line("video: " + input);
             if (!MainActivity.isPumping(gen)) {
                 return;
             }
@@ -413,27 +413,34 @@ public class MainActivity extends Activity {
                 if (playFile(cached, wallW, wallH, fpsValue, startMs, log, gen)) {
                     return;
                 }
-                log.line("видео: кэш не читается, разрешаю ссылку заново");
+                log.line("video: cache unreadable, resolving link again");
             }
             if (!MainActivity.isPumping(gen)) {
                 return;
             }
             List<VideoResolver.Candidate> cands = VideoResolver.resolve(input, log);
             if (cands.isEmpty()) {
-                log.line("видео: поток не получен (ссылка/доступ к YouTube?)");
+                log.line("video: no stream (bad link / YouTube access?)");
                 return;
             }
-            log.line("видео: кандидатов " + cands.size() + ", стена " + wallW + "x" + wallH);
+            log.line("video: candidates " + cands.size() + ", wall " + wallW + "x" + wallH);
 
-            for (int i = 0; i < cands.size() && i < 4 && MainActivity.isPumping(gen); i++) {
+            for (int i = 0; i < cands.size() && i < 10 && MainActivity.isPumping(gen); i++) {
                 VideoResolver.Candidate c = cands.get(i);
-                log.line("пробую: " + c.label);
+                log.line("trying: " + c.label);
                 File f = VideoResolver.download(c, dir, 300L * 1024 * 1024, input, log, gen);
                 if (f != null) {
                     if (playFile(f, wallW, wallH, fpsValue, startMs, log, gen)) {
                         return;
                     }
-                    log.line("файл не читается, пробую потоком");
+                    log.line("file unreadable, trying stream");
+                } else {
+                    int http = VideoResolver.lastHttpCode;
+                    if (http == 400 || http == 403 || http == 404 || http == 410) {
+                        // URL rejected by the CDN: streaming the same URL will fail too.
+                        log.line("download rejected (HTTP " + http + "), next candidate");
+                        continue;
+                    }
                 }
                 if (!MainActivity.isPumping(gen)) {
                     return;
@@ -441,12 +448,11 @@ public class MainActivity extends Activity {
                 HashMap<String, String> headers = new HashMap<>();
                 headers.put("User-Agent", c.userAgent);
                 headers.put("Referer", "https://www.youtube.com/");
-                headers.put("Range", "bytes=0-");
                 if (playUrl(c.url, headers, wallW, wallH, fpsValue, startMs, log, gen)) {
                     return;
                 }
             }
-            log.line("видео: все источники не сработали");
+            log.line("video: all sources failed");
         }, "video-pump-" + gen).start();
     }
 
@@ -478,13 +484,13 @@ public class MainActivity extends Activity {
         if (!isPumping(gen)) {
             return false;
         }
-        log.line("видео: MediaCodec не сработал, пробую MediaMetadataRetriever");
+        log.line("video: MediaCodec failed, trying MediaMetadataRetriever");
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
             r.setDataSource(f.getAbsolutePath());
             return pumpFrames(r, wallW, wallH, fpsValue, startMs, log, gen);
         } catch (Throwable e) {
-            log.line("видео: файл — " + e);
+            log.line("video: file - " + e);
             return false;
         } finally {
             try {
@@ -501,7 +507,7 @@ public class MainActivity extends Activity {
             r.setDataSource(url, headers);
             return pumpFrames(r, wallW, wallH, fpsValue, startMs, log, gen);
         } catch (Throwable e) {
-            log.line("видео: поток — " + e);
+            log.line("video: stream - " + e);
             return false;
         } finally {
             try {
@@ -521,10 +527,10 @@ public class MainActivity extends Activity {
         }
         String wStr = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
         String hStr = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
-        log.line("видео: " + wStr + "x" + hStr + ", " + (durMs / 1000) + " с, "
-                + fpsValue + " кадр/с");
+        log.line("video: " + wStr + "x" + hStr + ", " + (durMs / 1000) + " s, "
+                + fpsValue + " fps");
         if (durMs <= 0) {
-            log.line("видео: длительность неизвестна, читаю по одному кадру");
+            log.line("video: duration unknown, reading frame by frame");
         }
         long step = (long) (1000 / fpsValue);
         long t = Math.max(0, startMs);
@@ -536,7 +542,7 @@ public class MainActivity extends Activity {
         try {
             while (isPumping(gen)) {
                 if (!nativeIsRunning()) {
-                    log.line("комната закрылась/создание не удалось; останавливаю видео");
+                    log.line("room closed/creation failed; stopping video");
                     pumping = false;
                     return sent > 0;
                 }
@@ -544,7 +550,7 @@ public class MainActivity extends Activity {
                     Bitmap bm = r.getFrameAtTime(t * 1000L, MediaMetadataRetriever.OPTION_CLOSEST);
                     if (bm == null) {
                         if (t == 0) {
-                            log.line("видео: кадр не декодируется");
+                            log.line("video: frame decode failed");
                             return false;
                         }
                         t = 0;
@@ -577,7 +583,7 @@ public class MainActivity extends Activity {
                     sent++;
                     if (sent % 10 == 0) {
                         long sec = Math.max(1, (System.currentTimeMillis() - startedAt) / 1000);
-                        log.line("кадров: " + sent + " (" + (sent / sec) + "/с), " + (t / 1000) + " с");
+                        log.line("frames: " + sent + " (" + (sent / sec) + "/s), " + (t / 1000) + " s");
                     }
                     t += step;
                     if (durMs > 0 && t >= durMs) {
@@ -587,7 +593,7 @@ public class MainActivity extends Activity {
                 } catch (InterruptedException e) {
                     break;
                 } catch (Throwable e) {
-                    log.line("видео: сбой кадра — " + e);
+                    log.line("video: frame error - " + e);
                     return sent > 0;
                 }
             }

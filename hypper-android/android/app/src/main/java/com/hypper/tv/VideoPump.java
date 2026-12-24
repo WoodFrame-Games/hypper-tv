@@ -49,7 +49,7 @@ final class VideoPump {
                 }
             }
             if (track < 0 || fmt == null || mime == null) {
-                sink.line("видео: дорожка не найдена");
+                sink.line("video: track not found");
                 return false;
             }
             int width = fmt.getInteger(MediaFormat.KEY_WIDTH);
@@ -58,7 +58,7 @@ final class VideoPump {
             if (fmt.containsKey(MediaFormat.KEY_ROTATION)) {
                 rotation = ((fmt.getInteger(MediaFormat.KEY_ROTATION) % 360) + 360) % 360;
             }
-            sink.line("видео: MediaCodec " + mime + " " + width + "x" + height
+            sink.line("video: MediaCodec " + mime + " " + width + "x" + height
                     + (rotation != 0 ? " rot=" + rotation : ""));
             final long startUs = startMs > 0 ? startMs * 1000L : 0L;
 
@@ -131,8 +131,8 @@ final class VideoPump {
                             nextPush = now + stepMs;
                             if (sent % 10 == 0) {
                                 long sec = Math.max(1, (now - startedAt) / 1000);
-                                sink.line("кадров: " + sent + " (" + (sent / sec) + "/с), "
-                                        + (info.presentationTimeUs / 1000000) + " с");
+                                sink.line("frames: " + sent + " (" + (sent / sec) + "/s), "
+                                        + (info.presentationTimeUs / 1000000) + " s");
                             }
                         }
                     }
@@ -141,7 +141,7 @@ final class VideoPump {
             }
             return sent > 0;
         } catch (Throwable e) {
-            sink.line("видео: MediaCodec — " + e);
+            sink.line("video: MediaCodec - " + e);
             return false;
         } finally {
             try {
