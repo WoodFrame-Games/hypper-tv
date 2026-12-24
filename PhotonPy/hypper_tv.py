@@ -59,40 +59,91 @@ import time
 import photon0509 as ph
 import ptWorkFreeze as pt
 
+try:
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
 MON_W = 1.73   # шаг мониторов по X (из Optimized.py)
 MON_H = 1.06   # шаг по Y
 MON_ROT = (0.0, 1.0, 0.0, 0.0)   # монитор повёрнут на 180° по Y
 
 
+def _patch_reliable_receive() -> None:
+    """Pump + retransmit unacked UDP fragments while waiting for a reply."""
+    cls = ph.AsyncPhotonUdp
+    if getattr(cls, '_hypper_reliable_patch', False):
+        return
+
+    async def receive_timeout(self, ms: int):
+        if self._queue:
+            return self._queue.popleft()
+        deadline = time.monotonic() + max(0.0, ms / 1000.0)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return (255, b"")
+            step = min(remaining, 0.30)
+            msgs = await asyncio.to_thread(self._c.pump, max(0.01, step))
+            self._queue.extend(msgs)
+            try:
+                await asyncio.to_thread(self._c.retransmit, 0.30, 40)
+            except Exception:
+                pass
+            if self._queue:
+                return self._queue.popleft()
+
+    cls.receive_timeout = receive_timeout
+    cls._hypper_reliable_patch = True
+
+
+def frame_to_nibbles(frame: bytes, prev: bytes | None, tol: int = 1) -> bytes:
+    """4-битные нибблы RGB из RGB24 с временным гистерезисом (антидребезг шума)."""
+    n = len(frame)
+    out = bytearray(n)
+    if prev is not None and len(prev) == n:
+        for i in range(n):
+            v = frame[i] >> 4
+            p = prev[i]
+            out[i] = p if abs(v - p) <= tol else v
+    else:
+        for i in range(n):
+            out[i] = frame[i] >> 4
+    return bytes(out)
+
+
+def nibbles_to_rgb24(nib: bytes) -> bytes:
+    out = bytearray(len(nib))
+    for i in range(len(nib)):
+        out[i] = nib[i] << 4
+    return bytes(out)
+
+
 def frame_text(frame: bytes, w: int, h: int, size: int, fw: int, fh: int,
                ox: int = 0, oy: int = 0) -> str:
-    """Кусок RGB24-кадра (fw x fh) -> rich-text из блоков █ (h строк по w)."""
-    # Как cell_text_from_frame в Android: Monitor зеркалит текст по X и
-    # переворачивает по Y, поэтому кадр заранее отражаем. Цвета RLE.
+    """Кусок RGB24-кадра (fw x fh) -> rich-text из блоков █ (h строк по w).
+    RLE по всему потоку: <color=#RGB> без </color>, '\n' внутри рана,
+    соседние пиксели в пределах 1 шага ниббла сливаются."""
     wall_w, wall_h = max(1, fw), max(1, fh)
+    tol = 1
     out = [f"<size={size}%><b>"]
+    cur = None
     for y in range(h):
         sy = min(oy + (h - 1 - y), wall_h - 1)
-        x = 0
-        while x < w:
+        for x in range(w):
             gx = min(ox + (w - 1 - x), wall_w - 1)
             i = (sy * wall_w + gx) * 3
             if i + 2 < len(frame):
                 r, g, b = frame[i] >> 4, frame[i + 1] >> 4, frame[i + 2] >> 4
             else:
                 r = g = b = 0
-            x2 = x + 1
-            while x2 < w:
-                gx2 = min(ox + (w - 1 - x2), wall_w - 1)
-                i2 = (sy * wall_w + gx2) * 3
-                if not (i2 + 2 < len(frame)
-                        and frame[i2] >> 4 == r
-                        and frame[i2 + 1] >> 4 == g
-                        and frame[i2 + 2] >> 4 == b):
-                    break
-                x2 += 1
-            out.append(f"<color=#{r:X}{g:X}{b:X}>" + "\u2588" * (x2 - x) + "</color>")
-            x = x2
+            if cur is not None and abs(r - cur[0]) <= tol and abs(g - cur[1]) <= tol and abs(b - cur[2]) <= tol:
+                r, g, b = cur
+            if (r, g, b) != cur:
+                out.append(f"<color=#{r:X}{g:X}{b:X}>")
+                cur = (r, g, b)
+            out.append("\u2588")
         if y + 1 < h:
             out.append("\n")
     out.append("</b></size>")
@@ -372,6 +423,8 @@ def _default_tool(name: str, rel: str) -> str:
 async def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--room", default="", help="имя комнаты (если пусто — запрос с клавиатуры)")
+    ap.add_argument("--room-file", default="", help="read raw room name from UTF-8 file")
+    ap.add_argument("--app-ver", default="0.5.1.1", help="Photon AppVersion (game 0.5.1.1)")
     ap.add_argument("--raw-name", action="store_true",
                     help="не вырезать теги: --room \"<color=red>HypperTV</color>\"")
     ap.add_argument("--debug-events", action="store_true",
@@ -431,6 +484,12 @@ async def main() -> int:
     ap.add_argument("--kick", action="store_true",
                     help="выкидывать чужих (по умолчанию выключено)")
     args = ap.parse_args()
+    if args.room_file:
+        with open(args.room_file, 'r', encoding='utf-8') as _rf:
+            args.room = _rf.read()
+    pt.PHOTON_APP_VER = args.app_ver
+    ph.APP_VER = args.app_ver
+    _patch_reliable_receive()
     if args.vid:
         # ID надёжнее URL: шелл иногда портит ссылку
         args.url = "https://youtu.be/" + args.vid.strip()
@@ -530,6 +589,9 @@ async def main() -> int:
         return False
 
     def handle_chat(msg_type, data) -> None:
+        if msg_type == 5:
+            print(f"DISCONNECT from server: {data[:32]!r}", flush=True)
+            raise SystemExit(3)
         """Ловим чат игры: RPC PostMassage (событие 200)."""
         if msg_type not in (2, 3, 4) or not data:
             return
@@ -664,6 +726,7 @@ async def main() -> int:
     t_start = time.time()
     cycle_idx = -1
     last_text: dict[int, str] = {}
+    prev_nib: bytes | None = None
     last_refresh = time.time()
     cycle_t0 = time.time()
 
@@ -695,12 +758,17 @@ async def main() -> int:
         else:
             frame = frames[idx % len(frames)]
             idx += 1
+        fw_, fh_ = args.cols * args.w, args.rows * args.h
+        # Временной гистерезис + слияние пикселей (та же схема, что в Android/PC).
+        _nib = frame_to_nibbles(frame, prev_nib)
+        if len(_nib) == fw_ * fh_ * 3:
+            prev_nib = _nib
+            frame = nibbles_to_rgb24(_nib)
         if len(last_text) != len(vids):
             last_text.clear()
         if args.refresh > 0 and time.time() - last_refresh > args.refresh:
             last_text.clear()          # периодический полный ре-синк
             last_refresh = time.time()
-        fw_, fh_ = args.cols * args.w, args.rows * args.h
 
         for i, vid in enumerate(vids):
             col, row = i % args.cols, i // args.cols
@@ -730,20 +798,20 @@ async def main() -> int:
             handle_chat(_mt, _dt)
         await st["master_ws"].retransmit()
 
-        if url_src is None:
-            t_next += period
-            sleep_for = t_next - time.time()
-            if sleep_for > 0:
-                await asyncio.sleep(sleep_for)
-            else:
-                t_next = time.time()
+        t_next += period
+        sleep_for = t_next - time.time()
+        if sleep_for > 0:
+            await asyncio.sleep(sleep_for)
+        else:
+            t_next = time.time()
 
         for _ in range(3):
             msg_type, data = await st["master_ws"].receive_timeout(5)
             handle_chat(msg_type, data)
             actor = join_actor(msg_type, data)
-            if actor and await handle_join(actor) and phone_actor == actor:
-                print(f"phone {actor} re-joined -> resending state (no new objects)",
+            accepted = bool(actor) and (args.accept_any or await handle_join(actor))
+            if accepted:
+                print(f"phone {actor} joined -> resending state (no new objects)",
                       flush=True)
                 await pt.resend_monitor_states(st, actor)
             if not data:

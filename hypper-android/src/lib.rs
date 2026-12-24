@@ -239,9 +239,32 @@ fn log(_vm: &JavaVM, msg: &str) {
     }
 }
 
-/// Текст панели из кадра (RGB24, размер wall_w x wall_h).
+/// Допуск слияния соседних пикселей в один ран (в шагах 4-битного канала, 0..15).
+/// 1 шаг = 17/255: на стене неразличимо, а шум/градиент склеиваются в длинные раны.
+const COLOR_MERGE_TOL: i16 = 1;
+
+/// 4-битные нибблы RGB (по байту на канал, 0..15) из RGB24 с временным
+/// гистерезисом: если канал изменился не больше чем на COLOR_MERGE_TOL,
+/// оставляем прошлое значение (меньше мерцания и изменённых тайлов).
+fn frame_to_nibbles(frame: &[u8], prev: &[u8]) -> Vec<u8> {
+    let n = frame.len();
+    let mut cur = vec![0u8; n];
+    for i in 0..n {
+        let v = frame[i] >> 4;
+        cur[i] = match prev.get(i) {
+            Some(&p) if (v as i16 - p as i16).abs() <= COLOR_MERGE_TOL => p,
+            _ => v,
+        };
+    }
+    cur
+}
+
+/// Текст панели из 4-битных нибблов кадра (wall_w x wall_h, по 3 байта на пиксель).
+/// RLE по всему потоку: `<color=#RGB>` открывается только при смене цвета и не
+/// закрывается (следующий `<color>` перекрывает предыдущий), а перевод строки
+/// остаётся внутри рана — цвета на границе строк склеиваются.
 fn cell_text_from_frame(
-    frame: &[u8],
+    nib: &[u8],
     wall_w: usize,
     wall_h: usize,
     x0: usize,
@@ -250,44 +273,39 @@ fn cell_text_from_frame(
     h: u32,
     size: u32,
 ) -> String {
-    let mut s = String::with_capacity(6200);
+    let mut s = String::with_capacity(4200);
     s.push_str(&format!("<size={size}%><b>"));
+    let mut cur: Option<(u8, u8, u8)> = None;
     for y in 0..h as usize {
         // Monitor renders the text upside down (scale.y = -1) as well as
         // mirrored, so pre-flip the row order to keep the picture upright.
         let sy = (y0 + (h as usize - 1 - y)).min(wall_h - 1);
-        let mut x = 0usize;
-        while x < w as usize {
+        for x in 0..w as usize {
             // Monitor is rotated 180° about Y, so the game mirrors its text
             // horizontally. Pre-mirror the crop to cancel that out.
             let gx = (x0 + (w as usize - 1 - x)).min(wall_w - 1);
             let i = (sy * wall_w + gx) * 3;
-            let (r, g, b) = if i + 2 < frame.len() {
-                (frame[i] >> 4, frame[i + 1] >> 4, frame[i + 2] >> 4)
+            let (r, g, b) = if i + 2 < nib.len() {
+                (nib[i], nib[i + 1], nib[i + 2])
             } else {
                 (0, 0, 0)
             };
-            // Run-length encode equal colours: "<color=#A3F>████</color>"
-            // instead of one tag per pixel (much less Photon traffic).
-            let mut x2 = x + 1;
-            while x2 < w as usize {
-                let gx2 = (x0 + (w as usize - 1 - x2)).min(wall_w - 1);
-                let i2 = (sy * wall_w + gx2) * 3;
-                let same = i2 + 2 < frame.len()
-                    && (frame[i2] >> 4) == r
-                    && (frame[i2 + 1] >> 4) == g
-                    && (frame[i2 + 2] >> 4) == b;
-                if !same {
-                    break;
+            // Слияние с предыдущим цветом в пределах допуска (без видимой разницы).
+            let (r, g, b) = match cur {
+                Some((pr, pg, pb))
+                    if (r as i16 - pr as i16).abs() <= COLOR_MERGE_TOL
+                        && (g as i16 - pg as i16).abs() <= COLOR_MERGE_TOL
+                        && (b as i16 - pb as i16).abs() <= COLOR_MERGE_TOL =>
+                {
+                    (pr, pg, pb)
                 }
-                x2 += 1;
+                _ => (r, g, b),
+            };
+            if cur != Some((r, g, b)) {
+                s.push_str(&format!("<color=#{r:X}{g:X}{b:X}>"));
+                cur = Some((r, g, b));
             }
-            s.push_str(&format!("<color=#{r:X}{g:X}{b:X}>"));
-            for _ in x..x2 {
-                s.push('\u{2588}');
-            }
-            s.push_str("</color>");
-            x = x2;
+            s.push('\u{2588}');
         }
         if y + 1 < h as usize {
             s.push('\n');
@@ -574,6 +592,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
     let mut frame: u32 = 0;
     let mut last_text = vec![String::new(); total as usize];
     let mut last_refresh = Instant::now();
+    let mut prev_nibbles: Vec<u8> = Vec::new();
     while session_alive(sid) {
         if let Some(reason) = g.disconnect_reason() {
             let msg = format!("connection lost: {reason}; stopping wall");
@@ -601,6 +620,15 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
                 None => log(&vm, "no frame in core - drawing gradient"),
             }
         }
+        // 4-битные нибблы кадра с временным гистерезисом (один раз на кадр).
+        let cur_nibbles: Option<Vec<u8>> = frame_snapshot
+            .as_ref()
+            .filter(|(fw, fh, data)| {
+                *fw == (cfg.cols * src_w) as usize
+                    && *fh == (cfg.rows * src_h) as usize
+                    && data.len() >= fw * fh * 3
+            })
+            .map(|(_, _, data)| frame_to_nibbles(data, &prev_nibbles));
         let t0 = Instant::now();
         let mut synced: u32 = 0;
         for i in 0..total {
@@ -611,35 +639,20 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
                     pattern_text(i, cfg.cols, cw, ch, cfg.text_size),
                     String::new(),
                 )
-            } else if let Some((fw, fh, data)) = frame_snapshot.as_ref() {
-                if *fw == (cfg.cols * src_w) as usize && *fh == (cfg.rows * src_h) as usize {
-                    (
-                        cell_text_from_frame(
-                            data,
-                            *fw,
-                            *fh,
-                            (col * src_w) as usize,
-                            (row * src_h) as usize,
-                            cw,
-                            ch,
-                            cfg.text_size,
-                        ),
-                        String::new(),
-                    )
-                } else {
-                    (
-                        cell_text(
-                            cfg.cols * cw,
-                            cfg.rows * ch,
-                            col * cw,
-                            row * ch,
-                            cw,
-                            ch,
-                            cfg.text_size,
-                        ),
-                        String::new(),
-                    )
-                }
+            } else if let Some(nib) = cur_nibbles.as_ref() {
+                (
+                    cell_text_from_frame(
+                        nib,
+                        (cfg.cols * src_w) as usize,
+                        (cfg.rows * src_h) as usize,
+                        (col * src_w) as usize,
+                        (row * src_h) as usize,
+                        cw,
+                        ch,
+                        cfg.text_size,
+                    ),
+                    String::new(),
+                )
             } else {
                 (
                     cell_text(
@@ -669,6 +682,10 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
                 g.keepalive(20);
                 full_resync |= log_room_events(&mut g, &vm, owner);
             }
+        }
+        match cur_nibbles {
+            Some(nib) => prev_nibbles = nib,
+            None => prev_nibbles.clear(),
         }
         frame = frame.wrapping_add(1);
         g.keepalive(20);

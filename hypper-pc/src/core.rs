@@ -39,40 +39,56 @@ fn wall_pos(i: u32, cols: u32, rows: u32) -> (f32, f32) {
     (x, y)
 }
 
-fn cell_text(frame: &[u8], ww: usize, wh: usize, x0: usize, y0: usize,
+/// Допуск слияния соседних пикселей в один ран (в шагах 4-битного канала, 0..15).
+const COLOR_MERGE_TOL: i16 = 1;
+
+/// 4-битные нибблы RGB из RGB24 с временным гистерезисом (антидребезг шума).
+fn frame_to_nibbles(frame: &[u8], prev: &[u8]) -> Vec<u8> {
+    let n = frame.len();
+    let mut cur = vec![0u8; n];
+    for i in 0..n {
+        let v = frame[i] >> 4;
+        cur[i] = match prev.get(i) {
+            Some(&p) if (v as i16 - p as i16).abs() <= COLOR_MERGE_TOL => p,
+            _ => v,
+        };
+    }
+    cur
+}
+
+/// Текст тайла из 4-битных нибблов (по 3 байта на пиксель).
+/// `<color=#RGB>` открывается только при смене цвета и не закрывается;
+/// ран тянется через '\n' (перевод строки внутри рана).
+fn cell_text(nib: &[u8], ww: usize, wh: usize, x0: usize, y0: usize,
              w: u32, h: u32, size: u32) -> String {
-    let mut s = String::with_capacity(6200);
+    let mut s = String::with_capacity(4200);
     s.push_str(&format!("<size={size}%><b>"));
+    let mut cur: Option<(u8, u8, u8)> = None;
     for y in 0..h as usize {
         let sy = (y0 + (h as usize - 1 - y)).min(wh - 1);
-        let mut x = 0usize;
-        while x < w as usize {
+        for x in 0..w as usize {
             let gx = (x0 + (w as usize - 1 - x)).min(ww - 1);
             let i = (sy * ww + gx) * 3;
-            let (r, g, b) = if i + 2 < frame.len() {
-                (frame[i] >> 4, frame[i + 1] >> 4, frame[i + 2] >> 4)
+            let (r, g, b) = if i + 2 < nib.len() {
+                (nib[i], nib[i + 1], nib[i + 2])
             } else {
                 (0, 0, 0)
             };
-            let mut x2 = x + 1;
-            while x2 < w as usize {
-                let gx2 = (x0 + (w as usize - 1 - x2)).min(ww - 1);
-                let i2 = (sy * ww + gx2) * 3;
-                let same = i2 + 2 < frame.len()
-                    && (frame[i2] >> 4) == r
-                    && (frame[i2 + 1] >> 4) == g
-                    && (frame[i2 + 2] >> 4) == b;
-                if !same {
-                    break;
+            let (r, g, b) = match cur {
+                Some((pr, pg, pb))
+                    if (r as i16 - pr as i16).abs() <= COLOR_MERGE_TOL
+                        && (g as i16 - pg as i16).abs() <= COLOR_MERGE_TOL
+                        && (b as i16 - pb as i16).abs() <= COLOR_MERGE_TOL =>
+                {
+                    (pr, pg, pb)
                 }
-                x2 += 1;
+                _ => (r, g, b),
+            };
+            if cur != Some((r, g, b)) {
+                s.push_str(&format!("<color=#{r:X}{g:X}{b:X}>"));
+                cur = Some((r, g, b));
             }
-            s.push_str(&format!("<color=#{r:X}{g:X}{b:X}>"));
-            for _ in x..x2 {
-                s.push('\u{2588}');
-            }
-            s.push_str("</color>");
-            x = x2;
+            s.push('\u{2588}');
         }
         if y + 1 < h as usize {
             s.push('\n');
@@ -270,6 +286,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
     let mut last = Instant::now();
     let mut last_refresh = Instant::now();
     let mut last_text = vec![String::new(); total as usize];
+    let mut prev_nibbles: Vec<u8> = Vec::new();
     let mut sent = 0u64;
     while !STOP.load(Ordering::Relaxed) && end.map_or(true, |e| Instant::now() < e) {
         if let Some(reason) = g.disconnect_reason() {
@@ -282,12 +299,13 @@ pub fn run(cfg: Config) -> Result<(), String> {
         }
         let sync_all = full_resync;
         full_resync = false;
+        let nibbles = frame_to_nibbles(&frame, &prev_nibbles);
         for i in 0..total {
             let col = i % cfg.cols;
             let row = i / cfg.cols;
             let (x, y) = wall_pos(i, cfg.cols, cfg.rows);
             let text = cell_text(
-                &frame, wall_w as usize, wall_h as usize,
+                &nibbles, wall_w as usize, wall_h as usize,
                 (col * cfg.cell_w) as usize, (row * cfg.cell_h) as usize,
                 cfg.cell_w, cfg.cell_h, cfg.size,
             );
@@ -301,6 +319,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
                 full_resync |= log_room_events(&mut g, owner);
             }
         }
+        prev_nibbles = nibbles;
         sent += 1;
         g.keepalive(20);
         full_resync |= log_room_events(&mut g, owner);
