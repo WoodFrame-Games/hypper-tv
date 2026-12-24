@@ -425,7 +425,7 @@ public class MainActivity extends Activity {
             }
             log.line("video: candidates " + cands.size() + ", wall " + wallW + "x" + wallH);
 
-            for (int i = 0; i < cands.size() && i < 10 && MainActivity.isPumping(gen); i++) {
+            for (int i = 0; i < cands.size() && i < 40 && MainActivity.isPumping(gen); i++) {
                 VideoResolver.Candidate c = cands.get(i);
                 log.line("trying: " + c.label);
                 File f = VideoResolver.download(c, dir, 300L * 1024 * 1024, input, log, gen);
