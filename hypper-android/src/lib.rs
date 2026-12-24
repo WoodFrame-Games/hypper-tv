@@ -260,9 +260,10 @@ fn frame_to_nibbles(frame: &[u8], prev: &[u8]) -> Vec<u8> {
 }
 
 /// Текст панели из 4-битных нибблов кадра (wall_w x wall_h, по 3 байта на пиксель).
-/// RLE по всему потоку: `<color=#RGB>` открывается только при смене цвета и не
-/// закрывается (следующий `<color>` перекрывает предыдущий), а перевод строки
-/// остаётся внутри рана — цвета на границе строк склеиваются.
+/// RLE по всему потоку: `<color=#RGB>...</color>` закрывается при смене цвета/в
+/// конце, а перевод строки остаётся внутри рана — цвета на границе строк
+/// склеиваются, но теги остаются корректно закрытыми (без `</color>` Unity
+/// legacy-текст ломает раскраску).
 fn cell_text_from_frame(
     nib: &[u8],
     wall_w: usize,
@@ -302,6 +303,9 @@ fn cell_text_from_frame(
                 _ => (r, g, b),
             };
             if cur != Some((r, g, b)) {
+                if cur.is_some() {
+                    s.push_str("</color>");
+                }
                 s.push_str(&format!("<color=#{r:X}{g:X}{b:X}>"));
                 cur = Some((r, g, b));
             }
@@ -310,6 +314,9 @@ fn cell_text_from_frame(
         if y + 1 < h as usize {
             s.push('\n');
         }
+    }
+    if cur.is_some() {
+        s.push_str("</color>");
     }
     s.push_str("</b></size>");
     s

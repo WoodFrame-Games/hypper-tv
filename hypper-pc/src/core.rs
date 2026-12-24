@@ -57,7 +57,7 @@ fn frame_to_nibbles(frame: &[u8], prev: &[u8]) -> Vec<u8> {
 }
 
 /// Текст тайла из 4-битных нибблов (по 3 байта на пиксель).
-/// `<color=#RGB>` открывается только при смене цвета и не закрывается;
+/// `<color=#RGB>...</color>` закрывается при смене цвета/в конце;
 /// ран тянется через '\n' (перевод строки внутри рана).
 fn cell_text(nib: &[u8], ww: usize, wh: usize, x0: usize, y0: usize,
              w: u32, h: u32, size: u32) -> String {
@@ -85,6 +85,9 @@ fn cell_text(nib: &[u8], ww: usize, wh: usize, x0: usize, y0: usize,
                 _ => (r, g, b),
             };
             if cur != Some((r, g, b)) {
+                if cur.is_some() {
+                    s.push_str("</color>");
+                }
                 s.push_str(&format!("<color=#{r:X}{g:X}{b:X}>"));
                 cur = Some((r, g, b));
             }
@@ -93,6 +96,9 @@ fn cell_text(nib: &[u8], ww: usize, wh: usize, x0: usize, y0: usize,
         if y + 1 < h as usize {
             s.push('\n');
         }
+    }
+    if cur.is_some() {
+        s.push_str("</color>");
     }
     s.push_str("</b></size>");
     s

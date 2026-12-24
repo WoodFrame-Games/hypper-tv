@@ -123,8 +123,8 @@ def nibbles_to_rgb24(nib: bytes) -> bytes:
 def frame_text(frame: bytes, w: int, h: int, size: int, fw: int, fh: int,
                ox: int = 0, oy: int = 0) -> str:
     """Кусок RGB24-кадра (fw x fh) -> rich-text из блоков █ (h строк по w).
-    RLE по всему потоку: <color=#RGB> без </color>, '\n' внутри рана,
-    соседние пиксели в пределах 1 шага ниббла сливаются."""
+    RLE по всему потоку: <color=#RGB>...</color> закрывается при смене цвета и
+    в конце, '\n' внутри рана, соседние пиксели в пределах 1 шага ниббла сливаются."""
     wall_w, wall_h = max(1, fw), max(1, fh)
     tol = 1
     out = [f"<size={size}%><b>"]
@@ -141,11 +141,15 @@ def frame_text(frame: bytes, w: int, h: int, size: int, fw: int, fh: int,
             if cur is not None and abs(r - cur[0]) <= tol and abs(g - cur[1]) <= tol and abs(b - cur[2]) <= tol:
                 r, g, b = cur
             if (r, g, b) != cur:
+                if cur is not None:
+                    out.append("</color>")
                 out.append(f"<color=#{r:X}{g:X}{b:X}>")
                 cur = (r, g, b)
             out.append("\u2588")
         if y + 1 < h:
             out.append("\n")
+    if cur is not None:
+        out.append("</color>")
     out.append("</b></size>")
     return "".join(out)
 
