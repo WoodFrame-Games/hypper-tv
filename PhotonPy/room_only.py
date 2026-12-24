@@ -25,6 +25,41 @@ import hypper_tv as _tv  # noqa: F401  (loads packed photon0509 / ptWorkFreeze)
 import ptWorkFreeze as pt
 
 
+def _patch_reliable_receive() -> None:
+    """Pump + retransmit unacked UDP fragments while waiting for a reply.
+
+    Photon splits room names > ~1.1 KB into FRAGMENT commands. The packed client
+    sends them once and never calls retransmit() inside receive_timeout(), so a
+    single lost datagram makes a long-name CreateGame fail with
+    "no game server address". Slice the wait into 300 ms pumps and retransmit.
+    """
+    import photon0509 as _ph
+    cls = _ph.AsyncPhotonUdp
+    if getattr(cls, '_hypper_reliable_patch', False):
+        return
+
+    async def receive_timeout(self, ms: int):
+        if self._queue:
+            return self._queue.popleft()
+        deadline = time.monotonic() + max(0.0, ms / 1000.0)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return (255, b"")
+            step = min(remaining, 0.30)
+            msgs = await asyncio.to_thread(self._c.pump, max(0.01, step))
+            self._queue.extend(msgs)
+            try:
+                await asyncio.to_thread(self._c.retransmit, 0.30, 40)
+            except Exception:
+                pass
+            if self._queue:
+                return self._queue.popleft()
+
+    cls.receive_timeout = receive_timeout
+    cls._hypper_reliable_patch = True
+
+
 async def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--room", default="", help="room name (raw rich text with --raw-name)")
@@ -58,6 +93,7 @@ async def main() -> int:
     if args.room_file:
         with open(args.room_file, 'r', encoding='utf-8') as f:
             name = f.read()
+    _patch_reliable_receive()
     if not name:
         print("no room name given", flush=True)
         return 1

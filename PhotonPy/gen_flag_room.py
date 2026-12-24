@@ -1,64 +1,59 @@
 #!/usr/bin/env python3
-"""Generate a USSR flag room name for Hypper 0.5.1.1 (legacy UI Text rich text).
+"""Build the 96x42 px USSR flag room name from the real flag image.
 
-Pixel cell: <size=2%><b> -> 1x3 px solid blocks, 343 columns per wrapped line,
-14 rows fit into the 43 px ServerName rect. Rows are padded to 343 px with white
-'M' (2 px) and '#' (1 px) glyphs; block padding would cost 3 bytes per pixel.
+Display pipeline on Hypper 0.5.1.1:
+  <size=1%><b> and glyph 'M' -> 1x2 px colored pixel (21 rows = 42 px),
+  343 cells per wrapped line. Rows are 96 colored cells + 247 white 'M'
+  padding (343 chars total, 1 byte each); block '█' would cost 3 bytes.
+  Markup restores the real flag emblem cropped from the source image.
 """
 import os
 import sys
 from PIL import Image
 
-OUT_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'docs', 'room-flag-name.txt')
-PREVIEW_DEFAULT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'docs', 'room-flag-preview.png')
+HERE = os.path.dirname(os.path.abspath(__file__))
+DOCS = os.path.normpath(os.path.join(HERE, '..', 'docs'))
+SOURCE_DEFAULT = os.path.join(DOCS, 'flag-ussr-source.png')
+OUT_DEFAULT = os.path.join(DOCS, 'room-flag-name.txt')
+PREVIEW_DEFAULT = os.path.join(DOCS, 'room-flag-preview.png')
+PLAIN_DEFAULT = os.path.join(DOCS, 'room-flag-96x42.png')
 
-W, H = 96, 14
-C = 343          # wrap width in 1 px columns at <size=2%><b>
-IX, IY = 5, 0    # icon offset
+W, H = 96, 21           # 96x42 px, cell = 1x2 px
+C = 343                 # wrap width in cells at <size=1%><b>
+EMBLEM_CROP = (121, 35, 279, 268)
+IW, IH = 20, 16         # emblem grid, physical 20x32 px
+IX, IY = 5, 1
+THRESH = 0.28
+MARKER = 'ZFLG'
 
 RED = '#F00'
 GOLD = '#FD0'
 WHITE = '#FFF'
-
-# 24x14 hammer & sickle + star, rows of inclusive (x0, x1) spans in icon coords.
-ICON = [
-    [(15, 15)],
-    [(14, 16)],
-    [(10, 20)],
-    [(11, 19)],
-    [(12, 13), (17, 18)],
-    [(11, 12), (18, 19)],
-    [],
-    [(3, 8), (20, 22)],
-    [(1, 6), (7, 8), (22, 25)],
-    [(8, 9), (24, 27)],
-    [(9, 10), (26, 29)],
-    [(10, 11), (27, 30)],
-    [(11, 12), (25, 31)],
-    [(12, 13), (20, 26), (4, 19)],
-]
-
 RGB = {RED: (255, 0, 0), GOLD: (255, 205, 0), WHITE: (255, 255, 255)}
 
 
-def build_grid():
+def build_grid(src):
+    crop = src.crop(EMBLEM_CROP)
+    mask = Image.new('L', crop.size)
+    px = crop.load()
+    mp = mask.load()
+    for y in range(crop.height):
+        for x in range(crop.width):
+            r, g, b = px[x, y]
+            mp[x, y] = 255 if (g > 90 and r > 140) else 0
+    small = mask.resize((IW, IH), Image.BOX)
     grid = [[RED for _ in range(W)] for _ in range(H)]
-    for y, spans in enumerate(ICON):
-        for x0, x1 in spans:
-            for x in range(x0, x1 + 1):
+    for y in range(IH):
+        for x in range(IW):
+            if small.getpixel((x, y)) / 255.0 >= THRESH:
                 gx, gy = IX + x, IY + y
                 if 0 <= gx < W and 0 <= gy < H:
                     grid[gy][gx] = GOLD
     return grid
 
 
-def pad_chars(px):
-    # 'M' advances 2 px at <size=2%><b>, '#' advances 1 px; both are 1 UTF-8 byte.
-    return 'M' * (px // 2) + ('#' * (px % 2))
-
-
 def build_room_name(grid):
-    parts = ['<size=2%><b>']
+    parts = ['<size=1%><b>']
     for row in grid:
         x = 0
         while x < W:
@@ -66,35 +61,40 @@ def build_room_name(grid):
             x2 = x + 1
             while x2 < W and row[x2] == col:
                 x2 += 1
-            parts.append(f'<color={col}>' + '█' * (x2 - x) + '</color>')
+            parts.append(f'<color={col}>' + 'M' * (x2 - x) + '</color>')
             x = x2
-        parts.append(f'<color={WHITE}>' + pad_chars(C - W) + '</color>')
-    parts.append('<color=#FFF>ZFLG</color></b></size>')
+        parts.append(f'<color={WHITE}>' + 'M' * (C - W) + '</color>')
+    parts.append(f'<color=#FFF>{MARKER}</color></b></size>')
     return ''.join(parts)
 
 
-def save_preview(grid, path):
-    im = Image.new('RGB', (W, H * 3), (255, 255, 255))
+def save_previews(grid, preview_path, plain_path):
+    im = Image.new('RGB', (W, H * 2), (255, 255, 255))
     for gy, row in enumerate(grid):
         for gx, col in enumerate(row):
-            for dy in range(3):
-                im.putpixel((gx, gy * 3 + dy), RGB[col])
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    im.resize((W * 6, H * 3 * 6), Image.NEAREST).save(path)
+            im.putpixel((gx, gy * 2), RGB[col])
+            im.putpixel((gx, gy * 2 + 1), RGB[col])
+    os.makedirs(os.path.dirname(os.path.abspath(plain_path)), exist_ok=True)
+    im.save(plain_path)
+    im.resize((W * 6, H * 2 * 6), Image.NEAREST).save(preview_path)
 
 
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else OUT_DEFAULT
-    preview = sys.argv[2] if len(sys.argv) > 2 else PREVIEW_DEFAULT
-    grid = build_grid()
+    src_path = sys.argv[1] if len(sys.argv) > 1 else SOURCE_DEFAULT
+    out = sys.argv[2] if len(sys.argv) > 2 else OUT_DEFAULT
+    preview = sys.argv[3] if len(sys.argv) > 3 else PREVIEW_DEFAULT
+    plain = sys.argv[4] if len(sys.argv) > 4 else PLAIN_DEFAULT
+    src = Image.open(src_path).convert('RGB')
+    grid = build_grid(src)
     name = build_room_name(grid)
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, 'w', encoding='utf-8', newline='') as f:
         f.write(name)
-    save_preview(grid, preview)
-    print(f'chars={len(name)} bytes={len(name.encode("utf-8"))} grid={W}x{H} cell=1x3px wrap={C} marker=ZFLG')
+    save_previews(grid, preview, plain)
+    print(f'chars={len(name)} bytes={len(name.encode("utf-8"))} grid={W}x{H*2}px cell=1x2px wrap={C} marker={MARKER}')
     print(f'name={os.path.abspath(out)}')
     print(f'preview={os.path.abspath(preview)}')
+    print(f'plain={os.path.abspath(plain)}')
 
 
 if __name__ == '__main__':

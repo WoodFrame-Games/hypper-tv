@@ -436,19 +436,19 @@ public class MainActivity extends Activity {
             }
             boolean played = false;
             if (!dash.isEmpty()) {
-                played = tryCandidates(dash, dir, wallW, wallH, fpsValue, startMs, log, gen);
+                played = tryCandidates(dash, input, dir, wallW, wallH, fpsValue, startMs, log, gen);
             }
             if (!played && MainActivity.isPumping(gen)) {
                 // Own parser: watch page + player JS n/sig solve -> direct URLs.
                 List<VideoResolver.Candidate> own = VideoResolver.resolveOwn(input, dir, log);
                 if (!own.isEmpty()) {
                     log.line("video: own parser candidates " + own.size());
-                    played = tryCandidates(own, dir, wallW, wallH, fpsValue, startMs, log, gen);
+                    played = tryCandidates(own, input, dir, wallW, wallH, fpsValue, startMs, log, gen);
                 }
             }
             if (!played && MainActivity.isPumping(gen) && !hls.isEmpty()) {
                 log.line("video: trying HLS fallback (" + hls.size() + ")");
-                played = tryCandidates(hls, dir, wallW, wallH, fpsValue, startMs, log, gen);
+                played = tryCandidates(hls, input, dir, wallW, wallH, fpsValue, startMs, log, gen);
             }
             if (!played) {
                 log.line("video: all sources failed");
@@ -457,13 +457,13 @@ public class MainActivity extends Activity {
     }
 
     /** Tries candidates in order: download to cache, play file, else stream URL. */
-    private boolean tryCandidates(List<VideoResolver.Candidate> cands, File dir, int wallW,
-                                  int wallH, float fpsValue, long startMs,
+    private boolean tryCandidates(List<VideoResolver.Candidate> cands, String source, File dir,
+                                  int wallW, int wallH, float fpsValue, long startMs,
                                   VideoResolver.Log log, int gen) {
         for (int i = 0; i < cands.size() && i < 40 && MainActivity.isPumping(gen); i++) {
             VideoResolver.Candidate c = cands.get(i);
             log.line("trying: " + c.label);
-            File f = VideoResolver.download(c, dir, 300L * 1024 * 1024, c.label, log, gen);
+            File f = VideoResolver.download(c, dir, 300L * 1024 * 1024, source, log, gen);
             if (f != null) {
                 if (playFile(f, wallW, wallH, fpsValue, startMs, log, gen)) {
                     return true;

@@ -602,6 +602,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
             }
         }
         let t0 = Instant::now();
+        let mut synced: u32 = 0;
         for i in 0..total {
             let col = i % cfg.cols;
             let row = i / cfg.cols;
@@ -662,6 +663,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
                 // Как в старом скрипте: фон панели чёрный (Monitor.Color).
                 g.monitor_sync(vid, x, y, 15.0, (0.0, 1.0, 0.0, 0.0), &text, "#000000");
                 last_text[i as usize] = text;
+                synced += 1;
             }
             if (i + 1) % 16 == 0 {
                 g.keepalive(20);
@@ -672,7 +674,7 @@ fn worker(vm: Arc<JavaVM>, cfg: Cfg, sid: u64) {
         g.keepalive(20);
         full_resync |= log_room_events(&mut g, &vm, owner);
         if frame % 5 == 0 {
-            log(&vm, &format!("frame {frame}"));
+            log(&vm, &format!("frame {frame} sync={synced}/{total}"));
         }
         let spent = t0.elapsed();
         if spent < period {

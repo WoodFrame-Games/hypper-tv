@@ -174,49 +174,39 @@ final class VideoPump {
         int uPixelStride = planes[1].getPixelStride();
         int vRowStride = planes[2].getRowStride();
         int vPixelStride = planes[2].getPixelStride();
-        android.graphics.Rect crop = img.getCropRect();
-        int cropW = crop.width();
-        int cropH = crop.height();
-        if (cropW <= 0 || cropH <= 0) {
-            cropW = img.getWidth();
-            cropH = img.getHeight();
-            crop = new android.graphics.Rect(0, 0, cropW, cropH);
-        }
+        int iw = img.getWidth();
+        int ih = img.getHeight();
         boolean swap = rotation == 90 || rotation == 270;
-        int dw = swap ? cropH : cropW;
-        int dh = swap ? cropW : cropH;
+        int dw = swap ? ih : iw;
+        int dh = swap ? iw : ih;
         int o = 0;
         for (int oy = 0; oy < wallH; oy++) {
             int dy = oy * dh / wallH;
             for (int ox = 0; ox < wallW; ox++) {
                 int dx = ox * dw / wallW;
-                int lx;
-                int ly;
+                int sx;
+                int sy;
                 switch (rotation) {
                     case 90:
-                        lx = dy * cropW / dh;
-                        ly = cropH - 1 - dx * cropH / dw;
+                        sx = dy;
+                        sy = ih - 1 - dx;
                         break;
                     case 180:
-                        lx = cropW - 1 - dx * cropW / dw;
-                        ly = cropH - 1 - dy * cropH / dh;
+                        sx = iw - 1 - dx;
+                        sy = ih - 1 - dy;
                         break;
                     case 270:
-                        lx = cropW - 1 - dy * cropW / dh;
-                        ly = dx * cropH / dw;
+                        sx = iw - 1 - dy;
+                        sy = dx;
                         break;
                     default:
-                        lx = dx * cropW / dw;
-                        ly = dy * cropH / dh;
+                        sx = dx;
+                        sy = dy;
                         break;
                 }
-                int bx = crop.left + lx;
-                int by = crop.top + ly;
-                int y = (yb.get(by * yRowStride + bx * yPixelStride) & 0xFF) - 16;
-                int cx = bx >> 1;
-                int cy = by >> 1;
-                int u = (ub.get(cy * uRowStride + cx * uPixelStride) & 0xFF) - 128;
-                int v = (vb.get(cy * vRowStride + cx * vPixelStride) & 0xFF) - 128;
+                int y = (yb.get(sy * yRowStride + sx * yPixelStride) & 0xFF) - 16;
+                int u = (ub.get((sy / 2) * uRowStride + (sx / 2) * uPixelStride) & 0xFF) - 128;
+                int v = (vb.get((sy / 2) * vRowStride + (sx / 2) * vPixelStride) & 0xFF) - 128;
                 int c = 298 * y;
                 int r = (c + 409 * v + 128) >> 8;
                 int g = (c - 100 * u - 208 * v + 128) >> 8;
