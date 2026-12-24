@@ -17,6 +17,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 
@@ -93,6 +94,10 @@ public class MainActivity extends Activity {
     static boolean isWorkerRunning() {
         Activity act = current;
         return act instanceof MainActivity && ((MainActivity) act).nativeIsRunning();
+    }
+
+    static Activity currentActivity() {
+        return current;
     }
 
     @Override
@@ -419,41 +424,70 @@ public class MainActivity extends Activity {
                 return;
             }
             List<VideoResolver.Candidate> cands = VideoResolver.resolve(input, log);
-            if (cands.isEmpty()) {
-                log.line("video: no stream (bad link / YouTube access?)");
-                return;
-            }
             log.line("video: candidates " + cands.size() + ", wall " + wallW + "x" + wallH);
-
-            for (int i = 0; i < cands.size() && i < 40 && MainActivity.isPumping(gen); i++) {
-                VideoResolver.Candidate c = cands.get(i);
-                log.line("trying: " + c.label);
-                File f = VideoResolver.download(c, dir, 300L * 1024 * 1024, input, log, gen);
-                if (f != null) {
-                    if (playFile(f, wallW, wallH, fpsValue, startMs, log, gen)) {
-                        return;
-                    }
-                    log.line("file unreadable, trying stream");
+            List<VideoResolver.Candidate> dash = new ArrayList<>();
+            List<VideoResolver.Candidate> hls = new ArrayList<>();
+            for (VideoResolver.Candidate c : cands) {
+                if (c.hls) {
+                    hls.add(c);
                 } else {
-                    int http = VideoResolver.lastHttpCode;
-                    if (http == 400 || http == 403 || http == 404 || http == 410) {
-                        // URL rejected by the CDN: streaming the same URL will fail too.
-                        log.line("download rejected (HTTP " + http + "), next candidate");
-                        continue;
-                    }
-                }
-                if (!MainActivity.isPumping(gen)) {
-                    return;
-                }
-                HashMap<String, String> headers = new HashMap<>();
-                headers.put("User-Agent", c.userAgent);
-                headers.put("Referer", "https://www.youtube.com/");
-                if (playUrl(c.url, headers, wallW, wallH, fpsValue, startMs, log, gen)) {
-                    return;
+                    dash.add(c);
                 }
             }
-            log.line("video: all sources failed");
+            boolean played = false;
+            if (!dash.isEmpty()) {
+                played = tryCandidates(dash, dir, wallW, wallH, fpsValue, startMs, log, gen);
+            }
+            if (!played && MainActivity.isPumping(gen)) {
+                // Own parser: watch page + player JS n/sig solve -> direct URLs.
+                List<VideoResolver.Candidate> own = VideoResolver.resolveOwn(input, dir, log);
+                if (!own.isEmpty()) {
+                    log.line("video: own parser candidates " + own.size());
+                    played = tryCandidates(own, dir, wallW, wallH, fpsValue, startMs, log, gen);
+                }
+            }
+            if (!played && MainActivity.isPumping(gen) && !hls.isEmpty()) {
+                log.line("video: trying HLS fallback (" + hls.size() + ")");
+                played = tryCandidates(hls, dir, wallW, wallH, fpsValue, startMs, log, gen);
+            }
+            if (!played) {
+                log.line("video: all sources failed");
+            }
         }, "video-pump-" + gen).start();
+    }
+
+    /** Tries candidates in order: download to cache, play file, else stream URL. */
+    private boolean tryCandidates(List<VideoResolver.Candidate> cands, File dir, int wallW,
+                                  int wallH, float fpsValue, long startMs,
+                                  VideoResolver.Log log, int gen) {
+        for (int i = 0; i < cands.size() && i < 40 && MainActivity.isPumping(gen); i++) {
+            VideoResolver.Candidate c = cands.get(i);
+            log.line("trying: " + c.label);
+            File f = VideoResolver.download(c, dir, 300L * 1024 * 1024, c.label, log, gen);
+            if (f != null) {
+                if (playFile(f, wallW, wallH, fpsValue, startMs, log, gen)) {
+                    return true;
+                }
+                log.line("file unreadable, trying stream");
+            } else {
+                int http = VideoResolver.lastHttpCode;
+                if (http == 400 || http == 403 || http == 404 || http == 410) {
+                    // URL rejected by the CDN: streaming the same URL will fail too.
+                    log.line("download rejected (HTTP " + http + "), next candidate");
+                    continue;
+                }
+            }
+            if (!MainActivity.isPumping(gen)) {
+                return false;
+            }
+            HashMap<String, String> headers = new HashMap<>();
+            headers.put("User-Agent", c.userAgent);
+            headers.put("Referer", "https://www.youtube.com/");
+            if (playUrl(c.url, headers, wallW, wallH, fpsValue, startMs, log, gen)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private boolean playFile(final File f, int wallW, int wallH, final float fpsValue,

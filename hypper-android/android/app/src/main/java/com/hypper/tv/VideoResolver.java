@@ -11,8 +11,12 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -74,6 +78,10 @@ public final class VideoResolver {
     private static final String PRODUCER_UA =
             "com.google.ios.youtubeproducer/" + PRODUCER_VER
                     + " (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
+    /** Browser UA for the watch page (returns muxed itag 18 with a direct URL). */
+    private static final String IOS_SAFARI_UA =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) "
+                    + "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1";
 
     private static final String PLAYER_URL =
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
@@ -881,6 +889,437 @@ public final class VideoResolver {
             return new URL(new URL(base), ref).toString();
         } catch (Throwable e) {
             return ref;
+        }
+    }
+
+    /**
+     * Own YouTube parser: watch page HTML -> ytInitialPlayerResponse ->
+     * player JS -> solve n/sig challenges (YtSolver/WebView) -> direct URLs.
+     * Works when the player API is bot-checked, because the watch page is a
+     * normal web request. Returns candidates (muxed first, then adaptive mp4).
+     */
+    public static List<Candidate> resolveOwn(String input, File cacheDir, Log log) {
+        List<Candidate> out = new ArrayList<>();
+        String videoId = youTubeId(input);
+        if (videoId == null) {
+            return out;
+        }
+        long t0 = System.currentTimeMillis();
+        String html;
+        HttpURLConnection c = null;
+        try {
+            c = openFollowing("https://www.youtube.com/watch?v=" + videoId + "&hl=en&gl=US",
+                    IOS_SAFARI_UA, null);
+            int code = c.getResponseCode();
+            if (code != 200) {
+                log.line("own parser: watch page HTTP " + code);
+                return out;
+            }
+            html = readAll(c.getInputStream());
+        } catch (Throwable e) {
+            log.line("own parser: watch page error " + e);
+            return out;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+        log.line("own parser: watch page " + (html.length() / 1024) + " KB in "
+                + (System.currentTimeMillis() - t0) + " ms");
+        String prJson = extractJsonAfter(html, "ytInitialPlayerResponse");
+        if (prJson == null) {
+            log.line("own parser: ytInitialPlayerResponse not found");
+            return out;
+        }
+        JSONObject pr;
+        try {
+            pr = new JSONObject(prJson);
+        } catch (Throwable e) {
+            log.line("own parser: player response parse error " + e);
+            return out;
+        }
+        JSONObject ps = pr.optJSONObject("playabilityStatus");
+        String status = ps == null ? "" : ps.optString("status");
+        if (!"OK".equals(status)) {
+            log.line("own parser: playability " + status + " "
+                    + (ps == null ? "" : ps.optString("reason")));
+            return out;
+        }
+        JSONObject sd = pr.optJSONObject("streamingData");
+        if (sd == null) {
+            log.line("own parser: no streamingData");
+            return out;
+        }
+        String jsUrl = null;
+        Matcher jm = Pattern.compile("\"jsUrl\":\"([^\"]+)\"").matcher(html);
+        if (jm.find()) {
+            jsUrl = jm.group(1).replace("\\/", "/");
+            if (jsUrl.startsWith("/")) {
+                jsUrl = "https://www.youtube.com" + jsUrl;
+            }
+        }
+        List<JSONObject> fmts = new ArrayList<>();
+        fmts.addAll(collect(sd.optJSONArray("formats")));
+        fmts.addAll(collect(sd.optJSONArray("adaptiveFormats")));
+        List<String> nList = new ArrayList<>();
+        List<String> sigList = new ArrayList<>();
+        for (JSONObject f : fmts) {
+            String sc = f.optString("signatureCipher");
+            if (!sc.isEmpty()) {
+                Map<String, String> q = parseQuery(sc);
+                String s = q.get("s");
+                if (s != null && !s.isEmpty() && !sigList.contains(s)) {
+                    sigList.add(s);
+                }
+            }
+            String u = f.optString("url");
+            if (!u.isEmpty()) {
+                String n = parseQuery(queryOf(u)).get("n");
+                if (n != null && !n.isEmpty() && !nList.contains(n)) {
+                    nList.add(n);
+                }
+            }
+        }
+        Map<String, String> nMap = new HashMap<>();
+        Map<String, String> sigMap = new HashMap<>();
+        if ((!nList.isEmpty() || !sigList.isEmpty()) && jsUrl != null) {
+            long t1 = System.currentTimeMillis();
+            String playerJs = loadPlayerJs(jsUrl, cacheDir, log);
+            if (playerJs == null) {
+                log.line("own parser: player JS unavailable");
+                return out;
+            }
+            StringBuilder req = new StringBuilder("[");
+            if (!nList.isEmpty()) {
+                req.append("{\"type\":\"n\",\"challenges\":").append(toJsonArray(nList)).append("}");
+            }
+            if (!sigList.isEmpty()) {
+                if (req.length() > 1) {
+                    req.append(",");
+                }
+                req.append("{\"type\":\"sig\",\"challenges\":").append(toJsonArray(sigList)).append("}");
+            }
+            req.append("]");
+            String reqStr = req.toString();
+            String preName = "player_" + Integer.toHexString(jsUrl.hashCode()) + ".pre.js";
+            String pre = readCache(cacheDir, preName);
+            String res = null;
+            if (pre != null) {
+                long tp = System.currentTimeMillis();
+                res = YtSolver.solve(MainActivity.currentActivity(), jsUrl, "", pre, reqStr);
+                if (res != null) {
+                    try {
+                        JSONObject rj = new JSONObject(res);
+                        if ("error".equals(rj.optString("type"))) {
+                            res = null;
+                        }
+                    } catch (Throwable e) {
+                        res = null;
+                    }
+                }
+                if (res != null) {
+                    log.line("own parser: solved with cached player in "
+                            + (System.currentTimeMillis() - tp) + " ms");
+                }
+            }
+            if (res == null) {
+                res = YtSolver.solve(MainActivity.currentActivity(), jsUrl, playerJs, null, reqStr);
+            }
+            if (res == null) {
+                log.line("own parser: JS solver unavailable");
+                return out;
+            }
+            try {
+                JSONObject rj = new JSONObject(res);
+                if ("error".equals(rj.optString("type"))) {
+                    log.line("own parser: solver error " + rj.optString("error"));
+                    return out;
+                }
+                String pp = rj.optString("preprocessed_player");
+                if (pp != null && pp.length() > 100000) {
+                    writeCache(cacheDir, preName, pp);
+                }
+                org.json.JSONArray responses = rj.optJSONArray("responses");
+                if (responses != null) {
+                    for (int i = 0; i < responses.length(); i++) {
+                        JSONObject r = responses.optJSONObject(i);
+                        if (r == null) {
+                            continue;
+                        }
+                        JSONObject data = r.optJSONObject("data");
+                        if (data == null) {
+                            continue;
+                        }
+                        Map<String, String> target = "sig".equals(r.optString("type"))
+                                ? sigMap : nMap;
+                        java.util.Iterator<String> it = data.keys();
+                        while (it.hasNext()) {
+                            String k = it.next();
+                            target.put(k, data.optString(k));
+                        }
+                    }
+                }
+            } catch (Throwable e) {
+                log.line("own parser: solver result parse error " + e);
+                return out;
+            }
+            log.line("own parser: solved n=" + nMap.size() + " sig=" + sigMap.size()
+                    + " in " + (System.currentTimeMillis() - t1) + " ms");
+        }
+        List<JSONObject> muxed = new ArrayList<>();
+        List<JSONObject> adaptive = new ArrayList<>();
+        Map<JSONObject, String> finalUrl = new HashMap<>();
+        for (JSONObject f : fmts) {
+            String mime = f.optString("mimeType");
+            if (!mime.startsWith("video/mp4")) {
+                continue;
+            }
+            String u;
+            String sc = f.optString("signatureCipher");
+            if (!sc.isEmpty()) {
+                Map<String, String> q = parseQuery(sc);
+                String base = q.get("url");
+                String s = q.get("s");
+                String sp = q.get("sp");
+                if (base == null || s == null || sp == null) {
+                    continue;
+                }
+                String sig = sigMap.get(s);
+                if (sig == null) {
+                    continue;
+                }
+                u = base + (base.contains("?") ? "&" : "?") + sp + "=" + enc(sig);
+            } else {
+                u = f.optString("url");
+                if (u.isEmpty()) {
+                    continue;
+                }
+            }
+            String n = parseQuery(queryOf(u)).get("n");
+            if (n != null && nMap.containsKey(n)) {
+                u = replaceQueryParam(u, "n", nMap.get(n));
+            }
+            finalUrl.put(f, u);
+            if (mime.contains("mp4a")) {
+                muxed.add(f);
+            } else {
+                adaptive.add(f);
+            }
+        }
+        adaptive.sort((a, b) -> score(b) - score(a));
+        for (JSONObject f : muxed) {
+            addOwn(out, f, finalUrl.get(f), log);
+        }
+        for (JSONObject f : adaptive) {
+            addOwn(out, f, finalUrl.get(f), log);
+        }
+        return out;
+    }
+
+    private static void addOwn(List<Candidate> out, JSONObject f, String url, Log log) {
+        if (url == null) {
+            return;
+        }
+        long clen = f.optLong("contentLength", 0);
+        String label = "watch [own] itag=" + f.optInt("itag") + " "
+                + f.optString("qualityLabel", "?");
+        out.add(new Candidate(url, IOS_SAFARI_UA, label, clen, false, 0));
+        log.line("stream: " + label);
+    }
+
+    private static String loadPlayerJs(String jsUrl, File cacheDir, Log log) {
+        String name = "player_" + Integer.toHexString(jsUrl.hashCode()) + ".js";
+        File f = cacheDir == null ? null : new File(cacheDir, name);
+        if (f != null && f.isFile() && f.length() > 100000) {
+            try (InputStream in = new FileInputStream(f)) {
+                return readAll(in);
+            } catch (Throwable ignored) {
+            }
+        }
+        HttpURLConnection c = null;
+        try {
+            c = openFollowing(jsUrl, IOS_SAFARI_UA, null);
+            if (c.getResponseCode() != 200) {
+                log.line("own parser: player JS HTTP " + c.getResponseCode());
+                return null;
+            }
+            String js = readAll(c.getInputStream());
+            if (f != null && js.length() > 100000) {
+                try (OutputStream os = new FileOutputStream(f)) {
+                    os.write(js.getBytes("UTF-8"));
+                } catch (Throwable ignored) {
+                }
+            }
+            return js;
+        } catch (Throwable e) {
+            log.line("own parser: player JS error " + e);
+            return null;
+        } finally {
+            if (c != null) {
+                c.disconnect();
+            }
+        }
+    }
+
+    private static String readCache(File dir, String name) {
+        if (dir == null) {
+            return null;
+        }
+        File f = new File(dir, name);
+        if (!f.isFile() || f.length() < 1000) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(f)) {
+            return readAll(in);
+        } catch (Throwable e) {
+            return null;
+        }
+    }
+
+    private static void writeCache(File dir, String name, String data) {
+        if (dir == null) {
+            return;
+        }
+        try (OutputStream os = new FileOutputStream(new File(dir, name))) {
+            os.write(data.getBytes("UTF-8"));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static String toJsonArray(List<String> list) {
+        StringBuilder sb = new StringBuilder("[");
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) {
+                sb.append(",");
+            }
+            sb.append(JSONObject.quote(list.get(i)));
+        }
+        return sb.append("]").toString();
+    }
+
+    /** Extracts the JSON object assigned to marker (e.g. ytInitialPlayerResponse = {...}). */
+    private static String extractJsonAfter(String html, String marker) {
+        int from = 0;
+        while (true) {
+            int m = html.indexOf(marker, from);
+            if (m < 0) {
+                return null;
+            }
+            int i = m + marker.length();
+            while (i < html.length() && Character.isWhitespace(html.charAt(i))) {
+                i++;
+            }
+            if (i < html.length() && (html.charAt(i) == '=' || html.charAt(i) == ':')) {
+                i++;
+                while (i < html.length() && Character.isWhitespace(html.charAt(i))) {
+                    i++;
+                }
+            }
+            if (i < html.length() && html.charAt(i) == '{') {
+                String obj = scanBalanced(html, i);
+                if (obj != null) {
+                    return obj;
+                }
+            }
+            from = m + marker.length();
+        }
+    }
+
+    private static String scanBalanced(String html, int start) {
+        int depth = 0;
+        boolean inStr = false;
+        boolean esc = false;
+        for (int i = start; i < html.length(); i++) {
+            char ch = html.charAt(i);
+            if (inStr) {
+                if (esc) {
+                    esc = false;
+                } else if (ch == '\\') {
+                    esc = true;
+                } else if (ch == '"') {
+                    inStr = false;
+                }
+                continue;
+            }
+            if (ch == '"') {
+                inStr = true;
+            } else if (ch == '{') {
+                depth++;
+            } else if (ch == '}') {
+                depth--;
+                if (depth == 0) {
+                    return html.substring(start, i + 1);
+                }
+            }
+        }
+        return null;
+    }
+
+    private static String queryOf(String url) {
+        int q = url.indexOf('?');
+        if (q < 0) {
+            return "";
+        }
+        String s = url.substring(q + 1);
+        int h = s.indexOf('#');
+        return h >= 0 ? s.substring(0, h) : s;
+    }
+
+    private static Map<String, String> parseQuery(String query) {
+        Map<String, String> out = new HashMap<>();
+        if (query == null) {
+            return out;
+        }
+        for (String pair : query.split("&")) {
+            if (pair.isEmpty()) {
+                continue;
+            }
+            int eq = pair.indexOf('=');
+            String k = eq >= 0 ? pair.substring(0, eq) : pair;
+            String v = eq >= 0 ? pair.substring(eq + 1) : "";
+            try {
+                out.put(URLDecoder.decode(k, "UTF-8"), URLDecoder.decode(v, "UTF-8"));
+            } catch (Throwable ignored) {
+                out.put(k, v);
+            }
+        }
+        return out;
+    }
+
+    private static String replaceQueryParam(String url, String key, String newVal) {
+        int q = url.indexOf('?');
+        if (q < 0) {
+            return url;
+        }
+        String base = url.substring(0, q);
+        String query = url.substring(q + 1);
+        String[] parts = query.split("&");
+        StringBuilder sb = new StringBuilder();
+        boolean replaced = false;
+        for (String p : parts) {
+            if (sb.length() > 0) {
+                sb.append("&");
+            }
+            int eq = p.indexOf('=');
+            String k = eq >= 0 ? p.substring(0, eq) : p;
+            if (k.equals(key)) {
+                sb.append(k).append("=").append(enc(newVal));
+                replaced = true;
+            } else {
+                sb.append(p);
+            }
+        }
+        if (!replaced) {
+            sb.append("&").append(key).append("=").append(enc(newVal));
+        }
+        return base + "?" + sb;
+    }
+
+    private static String enc(String s) {
+        try {
+            return URLEncoder.encode(s, "UTF-8");
+        } catch (Throwable e) {
+            return s;
         }
     }
 
